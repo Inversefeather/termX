@@ -338,10 +338,17 @@ void layoutConn(ConnState* s) {
         if (show) y += row.height;
     }
 
-    int needed = std::max(360, y + 14);
+    // y is in client coordinates; convert the desired client size to the
+    // outer window size, otherwise the title bar / border non-client area
+    // eats into the buttons at the bottom and clips them.
+    int neededClient = std::max(360, y + 14);
     HWND dlg = s->fields[CF_OK] ? GetParent(s->fields[CF_OK]) : nullptr;
     if (dlg) {
-        SetWindowPos(dlg, nullptr, 0, 0, 540, needed,
+        RECT rc{};
+        GetClientRect(dlg, &rc);          // keep the current client width (534)
+        rc.bottom = neededClient;         // only adjust the client height
+        AdjustWindowRectEx(&rc, static_cast<DWORD>(GetWindowLongW(dlg, GWL_STYLE)), FALSE, 0);
+        SetWindowPos(dlg, nullptr, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         centerOnParent(dlg, s->parent);
         InvalidateRect(dlg, nullptr, TRUE);

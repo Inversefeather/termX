@@ -24,6 +24,9 @@
 #include "core/Terminal.h"
 #include "core/Types.h"
 #include "ui/Dialogs.h"
+#include "ui/InputPolicy.h"
+#include "ui/MenuPolicy.h"
+#include "ui/StatusPolicy.h"
 #include "ui/resource.h"
 
 namespace tx {
@@ -43,14 +46,6 @@ constexpr int kTabLeft = 6;
 constexpr int kTabWidth = 168;
 constexpr int kTabGap = 2;
 constexpr int kAddTabWidth = 28;
-
-enum MenuId {
-    IDM_NEW = 1001, IDM_MANAGER, IDM_DISCONNECT, IDM_CLOSE_TAB, IDM_EXIT,
-    IDM_COPY, IDM_PASTE, IDM_SELECT_ALL, IDM_FIND, IDM_CLEAR,
-    IDM_THEME_DARK, IDM_THEME_LIGHT, IDM_THEME_SOLARIZED, IDM_FONT, IDM_FULLSCREEN,
-    IDM_BROADCAST, IDM_PALETTE, IDM_LOG, IDM_SNIPPETS, IDM_ABOUT,
-    IDM_LOCAL, IDM_EDIT_TAB, IDM_RECONNECT_TAB, IDM_DUPLICATE_TAB
-};
 
 struct ConnectResult {
     bool ok = false;
@@ -798,11 +793,10 @@ void drawStatus(State* s, HDC dc, const RECT& rc) {
 
     std::wstring left;
     if (t) {
-        left = utf8ToWide(t->profile.name) + L"   ·   " +
-               utf8ToWide(protocolName(t->profile.protocol)) + L"   ·   " +
-               utf8ToWide(t->status.empty() ? t->profile.host : t->status);
+        left = utf8ToWide(statusLabel(protocolName(t->profile.protocol),
+                                      t->status, t->profile.host));
     } else {
-        left = L"就绪  ·  Ctrl+T 新建会话  ·  Ctrl+Shift+P 命令面板  ·  Ctrl+Shift+S 会话管理器";
+        left = L"就绪";
     }
     RECT leftRect{x, rc.top,
                   std::max(x + 20, static_cast<int>(rc.right) - reserved),
@@ -1064,6 +1058,9 @@ bool handleAuthFailure(State* s, Tab* t, const std::string& err) {
     if (t->term) t->term->feed(prompt.data(), prompt.size());
     t->awaitingPassword = true;
     t->pendingPassword.clear();
+    // Start from a clean slate: a stale suppressChar (from a previous prompt
+    // or an unrelated key) would swallow the first password character.
+    s->suppressChar = false;
     setStatus(t, "等待输入密码");
     RECT termOnly = termRectOf(s);
     InvalidateRect(s->hwnd, &termOnly, FALSE);
@@ -1495,9 +1492,12 @@ void handleKeyDown(State* s, WPARAM wParam, bool shift) {
             s->suppressChar = true;
             return;
         default:
-            // Printable characters are collected in handleChar (no echo).
-            if (wParam >= 0x20 && wParam != 0x7F) return;
-            s->suppressChar = true;
+            // Printable characters are collected by handleChar (no echo).
+            // Only keys that emit a paired WM_CHAR (e.g. Tab) should arm the
+            // flag. Arrow keys, Home/End, Fn keys and modifiers emit none;
+            // leaving suppressChar set for them swallows the next real
+            // password character — exactly the "cannot type" symptom.
+            s->suppressChar = consumesPairedChar(static_cast<unsigned int>(wParam));
             return;
         }
     }
@@ -1533,7 +1533,10 @@ void handleKeyDown(State* s, WPARAM wParam, bool shift) {
     }
     if (handled) {
         keySequence(s, seq);
-        s->suppressChar = true;
+        // Only Enter/Backspace/Escape produce a paired WM_CHAR that we must
+        // swallow. Arrow/Home/End/Fn keys emit none; leaving suppressChar set
+        // for them would eat the next typed character in the terminal.
+        s->suppressChar = consumesPairedChar(static_cast<unsigned int>(wParam));
     }
 }
 
@@ -1627,10 +1630,33 @@ void handleMouseDown(State* s, int x, int y, bool shift) {
     InvalidateRect(s->hwnd, &termOnly, TRUE);
 }
 
+// Gray out menu commands that cannot apply in the current state.
+void applyMenuState(HMENU menu) {
+    if (!menu) return;
+    const State* s = g_state;
+    const bool hasTab = s && s->active >= 0 &&
+                        s->active < static_cast<int>(s->tabs.size());
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i) {
+        MENUITEMINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_ID;
+        if (GetMenuItemInfoW(menu, i, TRUE, &info) && info.wID != 0) {
+            UINT flags = menuItemEnabled(static_cast<int>(info.wID), hasTab)
+                             ? (MF_BYCOMMAND | MF_ENABLED)
+                             : (MF_BYCOMMAND | MF_GRAYED);
+            EnableMenuItem(menu, info.wID, flags);
+        }
+    }
+}
+
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     State* s = g_state;
     switch (msg) {
     case WM_CREATE:
+        return 0;
+    case WM_INITMENUPOPUP:
+        applyMenuState(reinterpret_cast<HMENU>(wParam));
         return 0;
     case WM_SIZE:
         if (s && s->hwnd == hwnd) recomputeMetrics(s);
