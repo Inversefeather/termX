@@ -874,13 +874,14 @@ LRESULT CALLBACK scriptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-ScriptAction showScriptManager(HINSTANCE hInst, HWND parent,
-                               std::vector<ScriptProfile>& scripts,
-                               int& selectedIndex, std::string& err) {
+namespace {
+ScriptAction showScriptDialog(HINSTANCE hInst, HWND parent,
+                              std::vector<ScriptProfile>& scripts,
+                              int& selectedIndex, std::string& err, bool picker) {
     ScriptState st;
     st.hInst = hInst; st.parent = parent; st.scripts = &scripts;
     HWND hwnd = createDialogWindow(hInst, parent, L"TermXScriptDlg", scriptProc,
-                                   L"脚本管理器", 620, 440, &st);
+                                   picker ? L"选择脚本" : L"脚本管理器", 620, 440, &st);
     HWND list = makeControl(hInst, hwnd, L"ListBox", L"", 12, 12, 596, 330,
                             LBS_NOTIFY | LBS_HASSTRINGS | WS_BORDER | WS_VSCROLL, SFLD_LIST);
     for (const auto& sp : scripts) {
@@ -896,15 +897,33 @@ ScriptAction showScriptManager(HINSTANCE hInst, HWND parent,
     st.selected = selectedIndex;
 
     struct Btn { const wchar_t* text; int id; int x; };
-    const Btn buttons[] = {{L"导入脚本", SFLD_IMPORT, 12}, {L"删除", SFLD_DELETE, 108},
-                           {L"运行", SFLD_RUN, 204}, {L"关闭", SFLD_CLOSE, 516}};
-    for (const auto& b : buttons)
+    const Btn managerButtons[] = {{L"导入脚本", SFLD_IMPORT, 12}, {L"删除", SFLD_DELETE, 108},
+                                  {L"运行", SFLD_RUN, 204}, {L"关闭", SFLD_CLOSE, 516}};
+    const Btn pickerButtons[] = {{L"运行", SFLD_RUN, 260}, {L"取消", SFLD_CLOSE, 448}};
+    const Btn* buttons = picker ? pickerButtons : managerButtons;
+    const size_t count = picker ? 2 : 4;
+    for (size_t i = 0; i < count; ++i) {
+        const Btn& b = buttons[i];
         makeControl(hInst, hwnd, L"Button", b.text, b.x, 356, 88, 28, 0, b.id);
+    }
 
     runModal(hwnd, parent);
     selectedIndex = st.selected;
     err.clear();
     return st.action;
+}
+} // namespace
+
+ScriptAction showScriptManager(HINSTANCE hInst, HWND parent,
+                               std::vector<ScriptProfile>& scripts,
+                               int& selectedIndex, std::string& err) {
+    return showScriptDialog(hInst, parent, scripts, selectedIndex, err, false);
+}
+
+ScriptAction showScriptPicker(HINSTANCE hInst, HWND parent,
+                              std::vector<ScriptProfile>& scripts,
+                              int& selectedIndex, std::string& err) {
+    return showScriptDialog(hInst, parent, scripts, selectedIndex, err, true);
 }
 
 bool showFindDialog(HINSTANCE hInst, HWND parent, std::wstring& query, bool& forward) {

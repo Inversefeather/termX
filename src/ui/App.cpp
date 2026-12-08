@@ -1451,6 +1451,25 @@ void scriptManager(State* s) {
     }
 }
 
+// "Run script" always asks which script to use for the active tab. It used to
+// start scripts[0] directly once anything was imported, so clicking the menu
+// on another tab silently ran the wrong script with no chooser at all.
+void runScriptPicker(State* s) {
+    if (!activeTab(s)) {
+        MessageBoxW(s->hwnd, L"请先打开一个会话。", L"脚本", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (scriptRunDialog(true, !s->cfg.scripts.empty()) == ScriptRunDialog::Manager) {
+        scriptManager(s); // no scripts yet: let the user import one
+        return;
+    }
+    int sel = 0;
+    std::string err;
+    if (showScriptPicker(s->hInst, s->hwnd, s->cfg.scripts, sel, err) != ScriptAction::Run)
+        return;
+    if (sel >= 0 && sel < static_cast<int>(s->cfg.scripts.size())) startScript(s, sel);
+}
+
 void toggleLog(State* s) {
     Tab* t = activeTab(s);
     if (!t) return;
@@ -1686,13 +1705,9 @@ void onCommand(State* s, WPARAM wParam) {
     case IDM_SCRIPT_MANAGER:
         scriptManager(s);
         break;
-    case IDM_SCRIPT_RUN: {
-        if (s->cfg.scripts.empty()) { scriptManager(s); break; }
-        Tab* t = activeTab(s);
-        if (!t) { MessageBoxW(s->hwnd, L"请先打开一个会话。", L"脚本", MB_OK | MB_ICONINFORMATION); break; }
-        startScript(s, 0);
+    case IDM_SCRIPT_RUN:
+        runScriptPicker(s);
         break;
-    }
     case IDM_SCRIPT_STOP:
         stopScript(s);
         break;

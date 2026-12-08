@@ -42,6 +42,15 @@ int main() {
     check(globalAlways, "global commands stay enabled regardless of tab state");
 
     check(menuItemEnabled(IDM_NEW - 1, false), "unknown commands default to enabled (global)");
+
+    // Run-script must never silently reuse the first imported script: with no
+    // tab there is nothing to run, with scripts it always shows a chooser.
+    check(scriptRunDialog(false, true) == ScriptRunDialog::None,
+          "run script does nothing when no tab exists");
+    check(scriptRunDialog(true, false) == ScriptRunDialog::Manager,
+          "run script opens manager when no script is imported");
+    check(scriptRunDialog(true, true) == ScriptRunDialog::Picker,
+          "run script opens chooser even when scripts already exist");
     if (failures) {
         std::printf("\n%d menu policy test(s) failed.\n", failures);
         return 1;

@@ -29,6 +29,12 @@ ScriptAction showScriptManager(HINSTANCE hInst, HWND parent,
                                std::vector<ScriptProfile>& scripts,
                                int& selectedIndex, std::string& err);
 
+// Lightweight picker used by the "Run script" command: same list, only
+// Run / Cancel buttons so a script must be chosen on every invocation.
+ScriptAction showScriptPicker(HINSTANCE hInst, HWND parent,
+                              std::vector<ScriptProfile>& scripts,
+                              int& selectedIndex, std::string& err);
+
 bool showFindDialog(HINSTANCE hInst, HWND parent, std::wstring& query, bool& forward);
 
 // Interactive login credentials (used when SSH authentication fails).

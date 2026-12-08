@@ -39,4 +39,13 @@ inline bool menuItemEnabled(int id, bool hasTab) {
     }
 }
 
+// What the "Run script" command should show. It must always ask the user
+// which script to run - silently reusing the first entry would run the wrong
+// script on a different tab.
+enum class ScriptRunDialog { None, Manager, Picker };
+inline ScriptRunDialog scriptRunDialog(bool hasTab, bool hasScripts) {
+    if (!hasTab) return ScriptRunDialog::None;
+    return hasScripts ? ScriptRunDialog::Picker : ScriptRunDialog::Manager;
+}
+
 } // namespace tx
