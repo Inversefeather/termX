@@ -128,6 +128,17 @@ void testConfigRoundTrip() {
           "config contains passwordEncrypted field");
     check(raw.find("pw123") == std::string::npos,
           "config does not contain plaintext password");
+    check(raw.find("keypass") == std::string::npos,
+          "config does not contain plaintext private key passphrase");
+    check(raw.find("passphraseEncrypted") != std::string::npos,
+          "config stores encrypted key passphrase");
+
+    // Atomic write keeps the previous good copy and leaves no temp file.
+    check(tx::saveConfig(cfg, err), "second saveConfig succeeds");
+    std::string backupRaw;
+    check(readBytes(tx::configPath() + ".bak", backupRaw), "atomic write creates .bak");
+    check(backupRaw == raw, "backup holds the previous config");
+    removeFile(tx::configPath() + ".bak");
 
     tx::AppConfig loaded;
     check(tx::loadConfig(loaded, err), "loadConfig succeeds");
@@ -193,8 +204,24 @@ void testImportIds() {
               target.sessions[2].port == 2222,
           "bare array sessions imported with fresh ids");
 
+    // Old configs written before passphrase encryption must still import.
+    const std::string legacyFile = tx::configDir() + "\\test_legacy_passphrase.json";
+    check(writeBytes(legacyFile, "[{\"id\":\"LEGACY\",\"name\":\"Legacy\","
+                                 "\"protocol\":\"ssh\",\"privateKeyPassphrase\":\"oldphrase\"}]"),
+          "write legacy config with plaintext passphrase");
+    tx::AppConfig legacyTarget;
+    check(tx::importSessions(legacyFile, legacyTarget, err),
+          "legacy config imports successfully");
+    check(legacyTarget.sessions.size() == 1 &&
+              legacyTarget.sessions[0].privateKeyPassphrase == "oldphrase",
+          "legacy plaintext passphrase still readable");
+
     removeFile(configFile);
+    removeFile(configFile + ".bak");
     removeFile(arrayFile);
+    removeFile(arrayFile + ".bak");
+    removeFile(legacyFile);
+    removeFile(legacyFile + ".bak");
 }
 
 void testEncoding() {

@@ -25,6 +25,7 @@
 #include "core/ScriptEngine.h"
 #include "core/StringUtil.h"
 #include "core/Terminal.h"
+#include "core/VbsScript.h"
 #include "core/Types.h"
 #include "ui/Dialogs.h"
 #include "ui/InputPolicy.h"
@@ -1505,6 +1506,49 @@ void postScriptSend(State* s, int tabId, const std::string& text) {
                  reinterpret_cast<LPARAM>(new std::string(text)));
 }
 
+// Host adapter: the VBScript interpreter performs crt.* calls here so every
+// terminal write is marshalled to the UI thread and Stop stays responsive.
+class TabVbsHost final : public VbsHost {
+public:
+    TabVbsHost(State* s, int tabId) : s_(s), tabId_(tabId) {}
+
+    bool cancelled() const override { return s_->scriptCancel.load(); }
+
+    bool send(const std::string& text) override {
+        postScriptSend(s_, tabId_, text);
+        ::Sleep(35); // let the UI thread deliver the keystrokes first
+        return !cancelled();
+    }
+
+    bool waitFor(const std::string& text, int timeoutMs) override {
+        Tab* t = nullptr;
+        for (const auto& cand : s_->tabs) if (cand->id == tabId_) { t = cand.get(); break; }
+        if (!t) return false;
+        int waited = 0;
+        while (waited < timeoutMs && !cancelled()) {
+            const int slice = std::min(200, timeoutMs - waited);
+            if (t->scriptCapture.waitFor(text, slice)) return true;
+            waited += slice;
+        }
+        return false;
+    }
+
+    bool sleep(int ms) override {
+        for (int waited = 0; waited < ms && !cancelled(); waited += 50)
+            ::Sleep(std::min(50, ms - waited));
+        return !cancelled();
+    }
+
+    bool print(const std::string& text) override {
+        postScriptLog(s_, tabId_, text);
+        return !cancelled();
+    }
+
+private:
+    State* s_;
+    int tabId_;
+};
+
 // Worker thread: run parsed automation steps against one tab. All terminal
 // writes/log lines are marshalled to the UI thread via PostMessage; waits happen
 // on the tab's ScriptCapture so they don't block painting.
@@ -1523,6 +1567,27 @@ DWORD WINAPI scriptThreadMain(LPVOID param) {
     }
     std::string err;
     const ScriptFormat fmt = detectScriptFormat(profile.path);
+    if (fmt == ScriptFormat::VBScript) {
+        // Real SecureCRT VBScript: loops, functions and string expressions are
+        // executed by the interpreter, not flattened into linear steps.
+        VbsProgram program;
+        if (!parseVbsScript(src, program, err)) {
+            postScriptLog(s, tabId, "[TermX] 脚本解析失败: " +
+                                    (err.empty() ? "脚本为空" : err));
+        } else {
+            postScriptLog(s, tabId, "[TermX] 运行脚本 " + profile.name +
+                                    " (vbscript, " +
+                                    std::to_string(program.statements.size()) + " 段)");
+            TabVbsHost host(s, tabId);
+            const VbsResult result = runVbsProgram(program, host);
+            if (!result.error.empty()) postScriptLog(s, tabId, "[TermX] " + result.error);
+            postScriptLog(s, tabId, "[TermX] 脚本结束: " + profile.name +
+                                    " (" + std::to_string(result.steps) + " 步)");
+        }
+        PostMessageW(s->hwnd, WM_SCRIPT_DONE, 0, 0);
+        return 0;
+    }
+
     const std::vector<ScriptStep> steps = parseScript(src, fmt, err);
     std::string banner = "[TermX] 运行脚本 " + profile.name + " (" +
                          scriptFormatName(fmt) + ", " +

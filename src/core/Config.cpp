@@ -98,14 +98,37 @@ bool writeJsonFile(const std::string& path, const Json::Value& root, std::string
     writer["indentation"] = "";
     const std::string text = Json::writeString(writer, root);
 
-    FILE* fp = _wfopen(wide.c_str(), L"wb");
-    if (fp == nullptr) {
-        err = "cannot write file: " + path;
+    // Atomic replace: write to a sibling temp file, flush it to disk, keep a
+    // one-generation backup, then MoveFileExW over the original. A crash
+    // mid-write can no longer leave sessions.json truncated or empty.
+    const std::wstring tmp = wide + L".tmp";
+    const std::wstring bak = wide + L".bak";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = "cannot write temp file: " + path + ".tmp";
         return false;
     }
-    const bool ok = std::fwrite(text.data(), 1, text.size(), fp) == text.size();
-    if (std::fclose(fp) != 0 || !ok) {
-        err = "failed while writing file: " + path;
+    DWORD written = 0;
+    bool ok = true;
+    if (!text.empty())
+        ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) &&
+             written == text.size();
+    if (ok) ok = FlushFileBuffers(h) != 0;
+    CloseHandle(h);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        err = "failed while writing file: " + path + ".tmp";
+        return false;
+    }
+
+    if (GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES)
+        CopyFileW(wide.c_str(), bak.c_str(), FALSE); // keep the previous good copy
+
+    if (!MoveFileExW(tmp.c_str(), wide.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        err = "cannot replace file: " + path;
         return false;
     }
     return true;
@@ -152,7 +175,9 @@ Json::Value sessionToJson(const SessionProfile& p) {
         obj["passwordEncrypted"] = encryptSecret(p.password);
     }
     obj["privateKeyPath"] = p.privateKeyPath;
-    obj["privateKeyPassphrase"] = p.privateKeyPassphrase;
+    // Key passphrases are secrets too: never write them in clear text.
+    if (!p.privateKeyPassphrase.empty())
+        obj["passphraseEncrypted"] = encryptSecret(p.privateKeyPassphrase);
 
     obj["shellPath"] = p.shellPath;
     obj["workingDir"] = p.workingDir;
@@ -195,7 +220,9 @@ SessionProfile jsonToSession(const Json::Value& obj) {
     if (!encrypted.empty()) p.password = decryptSecret(encrypted);
 
     p.privateKeyPath = jstr(obj, "privateKeyPath");
-    p.privateKeyPassphrase = jstr(obj, "privateKeyPassphrase");
+    const std::string encPassphrase = jstr(obj, "passphraseEncrypted");
+    if (!encPassphrase.empty()) p.privateKeyPassphrase = decryptSecret(encPassphrase);
+    else p.privateKeyPassphrase = jstr(obj, "privateKeyPassphrase"); // legacy config
 
     p.shellPath = jstr(obj, "shellPath");
     p.workingDir = jstr(obj, "workingDir");
