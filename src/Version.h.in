@@ -1,0 +1,9 @@
+#pragma once
+
+// Generated from CMake project() version. Do not edit by hand.
+// Single source of truth: project(TermX VERSION ...) in CMakeLists.txt.
+#define TX_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define TX_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define TX_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define TX_VERSION "@PROJECT_VERSION@"
+#define TX_VERSION_W L"@PROJECT_VERSION@"

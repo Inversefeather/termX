@@ -1,0 +1,3 @@
+#include "ui/resource.h"
+
+IDI_TERM ICON "resources/TermX.ico"

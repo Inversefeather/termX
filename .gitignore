@@ -1,0 +1,14 @@
+# Build outputs
+/build/
+/bin/
+
+# Generated release packages
+/dist/
+
+# Local WorkBuddy session data
+/.workbuddy/
+
+# Editor / OS noise
+*.user
+Thumbs.db
+Desktop.ini
