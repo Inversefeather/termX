@@ -20,12 +20,14 @@
 #include "core/Config.h"
 #include "core/Crypto.h"
 #include "core/Log.h"
+#include "core/ScriptEngine.h"
 #include "core/StringUtil.h"
 #include "core/Terminal.h"
 #include "core/Types.h"
 #include "ui/Dialogs.h"
 #include "ui/InputPolicy.h"
 #include "ui/MenuPolicy.h"
+#include "ui/ReconnectPolicy.h"
 #include "ui/StatusPolicy.h"
 #include "ui/resource.h"
 
@@ -41,6 +43,9 @@ namespace {
 constexpr UINT WM_TERM_DATA = WM_APP + 1;
 constexpr UINT WM_TAB_ENDED = WM_APP + 2;
 constexpr UINT WM_CONNECT_DONE = WM_APP + 3;
+constexpr UINT WM_SCRIPT_DONE = WM_APP + 4;   // script finished / cancelled
+constexpr UINT WM_SCRIPT_LOG = WM_APP + 5;    // script wants a line in terminal
+constexpr UINT WM_SCRIPT_SEND = WM_APP + 6;   // script injects keys into a tab
 
 constexpr int kTabLeft = 6;
 constexpr int kTabWidth = 168;
@@ -70,6 +75,11 @@ struct Tab {
     // Interactive SSH password prompt (in-terminal, no modal dialog).
     bool awaitingPassword = false;
     std::string pendingPassword;
+    // A dropped link keeps this tab and its terminal buffer. Enter reconnects
+    // in place instead of opening a new tab.
+    bool linkLost = false;
+    // Rolling output capture used by the script engine's WaitForString.
+    ScriptCapture scriptCapture;
 };
 
 struct State {
@@ -111,6 +121,11 @@ struct State {
     bool fullscreen = false;
     RECT savedRect{};
     bool suppressChar = false;
+    // Script engine: a single script runs at a time against the active tab.
+    std::atomic<bool> scriptRunning{false};
+    std::atomic<bool> scriptCancel{false};
+    int scriptTabId = -1;
+    std::string scriptName;
 };
 
 State* g_state = nullptr;
@@ -918,12 +933,15 @@ void readerMain(State* s, Tab* t) {
         lastFlush = GetTickCount();
     };
 
+    bool linkDropped = false;
     while (!t->stop) {
         int n = t->proto ? t->proto->readSome(buf, sizeof(buf), 30) : -1;
         if (n > 0) {
             if (t->log.isOpen()) t->log.write(buf, static_cast<size_t>(n));
             std::string decoded(buf, static_cast<size_t>(n));
             if (t->profile.encoding == "gbk") decoded = gbkToUtf8(decoded);
+            // Feed the script engine's screen-echo capture before the UI paint.
+            t->scriptCapture.append(decoded);
             pending += decoded;
             // Coalesce bursts into one paint message. 8ms is below the
             // perceptual threshold but cuts message traffic dramatically.
@@ -932,12 +950,16 @@ void readerMain(State* s, Tab* t) {
         } else if (n == 0) {
             flushPending();
         } else {
+            // readSome returned -1: remote closed the channel or the socket
+            // failed. If we didn't initiate a stop, that is a network drop.
+            linkDropped = !t->stop;
             flushPending();
             break;
         }
     }
     flushPending();
-    PostMessageW(s->hwnd, WM_TAB_ENDED, static_cast<WPARAM>(t->id), 0);
+    PostMessageW(s->hwnd, WM_TAB_ENDED, static_cast<WPARAM>(t->id),
+                 linkDropped ? 1 : 0);
 }
 
 void openSession(State* s, const SessionProfile& profile) {
@@ -992,7 +1014,9 @@ void reconnectTab(State* s, Tab* t) {
     t->stop = true;
     if (t->reader.joinable()) t->reader.join();
     if (t->proto) t->proto->close();
-    t->proto = makeProtocol(t->profile.protocol);
+    // Use the profile-aware factory: Shell sessions without an explicit
+    // executable must keep using the built-in virtual shell, not cmd.exe.
+    t->proto = makeProtocolFor(t->profile);
     t->connected = false;
     t->stop = false;
     t->status = "连接中...";
@@ -1322,6 +1346,42 @@ void sessionManager(State* s) {
     }
 }
 
+void startScript(State* s, int index);
+
+void scriptManager(State* s) {
+    int sel = 0;
+    while (true) {
+        std::string err;
+        ScriptAction a = showScriptManager(s->hInst, s->hwnd, s->cfg.scripts, sel, err);
+        if (a == ScriptAction::Close || a == ScriptAction::None) break;
+        if (a == ScriptAction::Import) {
+            std::wstring p = chooseFilePath(s, false,
+                L"脚本文件 (*.py;*.vbs;*.js;*.sh;*.bat;*.cmd;*.ps1;*.txt)\0"
+                L"*.py;*.vbs;*.js;*.sh;*.bat;*.cmd;*.ps1;*.txt\0所有文件 (*.*)\0*.*\0\0", L"py");
+            if (!p.empty()) {
+                ScriptProfile sp;
+                sp.id = uniqueId();
+                sp.path = wideToUtf8(p);
+                const size_t slash = sp.path.find_last_of("\\/");
+                sp.name = slash == std::string::npos ? sp.path : sp.path.substr(slash + 1);
+                s->cfg.scripts.push_back(sp);
+                sel = static_cast<int>(s->cfg.scripts.size()) - 1;
+                saveConfig(s->cfg, err);
+            }
+        } else if (a == ScriptAction::Delete) {
+            if (sel >= 0 && sel < static_cast<int>(s->cfg.scripts.size())) {
+                s->cfg.scripts.erase(s->cfg.scripts.begin() + sel);
+                sel = 0;
+                saveConfig(s->cfg, err);
+            }
+        } else if (a == ScriptAction::Run) {
+            if (sel >= 0 && sel < static_cast<int>(s->cfg.scripts.size()))
+                startScript(s, sel);
+            break;
+        }
+    }
+}
+
 void toggleLog(State* s) {
     Tab* t = activeTab(s);
     if (!t) return;
@@ -1334,6 +1394,122 @@ void toggleLog(State* s) {
     if (!t->log.open(wideToUtf8(p), err))
         MessageBoxW(s->hwnd, utf8ToWide(err).c_str(), L"日志打开失败", MB_OK | MB_ICONERROR);
     InvalidateRect(s->hwnd, nullptr, TRUE);
+}
+
+// ------------------------------------------------------- reconnect / scripts
+
+// Re-establish a dropped link in the SAME tab, preserving the terminal buffer.
+// When the user did not opt into saving the password, the in-memory password is
+// dropped so the auth-failure path asks for it again in the terminal.
+void reconnectInPlace(State* s, Tab* t) {
+    if (!t) return;
+    if (!reusePasswordOnReconnect(t->profile.savePassword))
+        t->profile.password.clear();
+    t->linkLost = false;
+    t->awaitingPassword = false;
+    t->pendingPassword.clear();
+    reconnectTab(s, t);
+}
+
+// Read a UTF-8 (or GBK) script file from an arbitrary wide path.
+bool readScriptFile(const std::string& path, std::string& out) {
+    const std::wstring wide = utf8ToWide(path);
+    if (wide.empty()) return false;
+    FILE* fp = _wfopen(wide.c_str(), L"rb");
+    if (!fp) return false;
+    if (std::fseek(fp, 0, SEEK_END) != 0) { std::fclose(fp); return false; }
+    const long len = std::ftell(fp);
+    std::rewind(fp);
+    if (len < 0) { std::fclose(fp); return false; }
+    out.assign(static_cast<size_t>(len), '\0');
+    const bool ok = out.empty() || std::fread(&out[0], 1, out.size(), fp) == out.size();
+    std::fclose(fp);
+    return ok;
+}
+
+void postScriptLog(State* s, int tabId, const std::string& text) {
+    PostMessageW(s->hwnd, WM_SCRIPT_LOG, static_cast<WPARAM>(tabId),
+                 reinterpret_cast<LPARAM>(new std::string(text)));
+}
+
+void postScriptSend(State* s, int tabId, const std::string& text) {
+    PostMessageW(s->hwnd, WM_SCRIPT_SEND, static_cast<WPARAM>(tabId),
+                 reinterpret_cast<LPARAM>(new std::string(text)));
+}
+
+// Worker thread: run parsed automation steps against one tab. All terminal
+// writes/log lines are marshalled to the UI thread via PostMessage; waits happen
+// on the tab's ScriptCapture so they don't block painting.
+DWORD WINAPI scriptThreadMain(LPVOID param) {
+    State* s = g_state;
+    auto* ctx = static_cast<ScriptProfile*>(param);
+    const int tabId = s->scriptTabId;
+    ScriptProfile profile = *ctx;
+    delete ctx;
+
+    std::string src;
+    if (!readScriptFile(profile.path, src)) {
+        postScriptLog(s, tabId, "[TermX] 脚本读取失败: " + profile.path);
+        PostMessageW(s->hwnd, WM_SCRIPT_DONE, 0, 0);
+        return 0;
+    }
+    std::string err;
+    const ScriptFormat fmt = detectScriptFormat(profile.path);
+    const std::vector<ScriptStep> steps = parseScript(src, fmt, err);
+    std::string banner = "[TermX] 运行脚本 " + profile.name + " (" +
+                         scriptFormatName(fmt) + ", " +
+                         std::to_string(steps.size()) + " 步)";
+    postScriptLog(s, tabId, banner);
+
+    for (const ScriptStep& step : steps) {
+        if (s->scriptCancel.load()) break;
+        switch (step.kind) {
+        case ScriptStep::Kind::Send:
+            postScriptSend(s, tabId, step.text);
+            Sleep(40);
+            break;
+        case ScriptStep::Kind::WaitForString: {
+            Tab* t = nullptr;
+            for (const auto& cand : s->tabs) if (cand->id == tabId) { t = cand.get(); break; }
+            if (t) t->scriptCapture.waitFor(step.text, step.timeoutMs);
+            break;
+        }
+        case ScriptStep::Kind::Sleep:
+            for (int waited = 0; waited < step.timeoutMs && !s->scriptCancel.load(); waited += 50)
+                Sleep(std::min(50, step.timeoutMs - waited));
+            break;
+        case ScriptStep::Kind::Print:
+            postScriptLog(s, tabId, step.text);
+            break;
+        }
+    }
+    postScriptLog(s, tabId, "[TermX] 脚本结束: " + profile.name);
+    PostMessageW(s->hwnd, WM_SCRIPT_DONE, 0, 0);
+    return 0;
+}
+
+void startScript(State* s, int index) {
+    if (index < 0 || index >= static_cast<int>(s->cfg.scripts.size())) return;
+    Tab* t = activeTab(s);
+    if (!t) return;
+    if (s->scriptRunning.load()) {
+        MessageBoxW(s->hwnd, L"已有脚本正在运行，请先停止。", L"脚本", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    s->scriptCancel = false;
+    s->scriptRunning = true;
+    s->scriptTabId = t->id;
+    s->scriptName = s->cfg.scripts[static_cast<size_t>(index)].name;
+    t->scriptCapture.clear();
+    HANDLE h = CreateThread(nullptr, 0, scriptThreadMain,
+                            new ScriptProfile(s->cfg.scripts[static_cast<size_t>(index)]), 0, nullptr);
+    if (h) CloseHandle(h);
+    else { s->scriptRunning = false; }
+}
+
+void stopScript(State* s) {
+    if (!s->scriptRunning.load()) return;
+    s->scriptCancel = true;
 }
 
 // ------------------------------------------------------------------- commands
@@ -1365,7 +1541,7 @@ void onCommand(State* s, WPARAM wParam) {
         break;
     case IDM_RECONNECT_TAB: {
         Tab* t = activeTab(s);
-        if (t) reconnectTab(s, t);
+        if (t) reconnectInPlace(s, t);
         break;
     }
     case IDM_DUPLICATE_TAB:
@@ -1373,6 +1549,19 @@ void onCommand(State* s, WPARAM wParam) {
         break;
     case IDM_MANAGER:
         sessionManager(s);
+        break;
+    case IDM_SCRIPT_MANAGER:
+        scriptManager(s);
+        break;
+    case IDM_SCRIPT_RUN: {
+        if (s->cfg.scripts.empty()) { scriptManager(s); break; }
+        Tab* t = activeTab(s);
+        if (!t) { MessageBoxW(s->hwnd, L"请先打开一个会话。", L"脚本", MB_OK | MB_ICONINFORMATION); break; }
+        startScript(s, 0);
+        break;
+    }
+    case IDM_SCRIPT_STOP:
+        stopScript(s);
         break;
     case IDM_DISCONNECT: {
         Tab* t = activeTab(s);
@@ -1477,6 +1666,15 @@ void keySequence(State* s, const std::string& seq) {
 
 void handleKeyDown(State* s, WPARAM wParam, bool shift) {
     Tab* t = activeTab(s);
+    // A dropped link keeps its tab. Enter reconnects in the same tab, keeping
+    // all previous output; any other key is ignored until reconnected.
+    if (t && t->linkLost && !t->connected) {
+        if (wParam == VK_RETURN) {
+            reconnectInPlace(s, t);
+            s->suppressChar = true;
+        }
+        return;
+    }
     if (t && t->awaitingPassword) {
         switch (wParam) {
         case VK_RETURN:
@@ -1726,6 +1924,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         AppendMenuW(menu, MF_STRING, IDM_RECONNECT_TAB, L"重新连接");
         AppendMenuW(menu, MF_STRING, IDM_DUPLICATE_TAB, L"复制会话");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, IDM_SCRIPT_MANAGER, L"执行脚本...");
         AppendMenuW(menu, MF_STRING, IDM_CLOSE_TAB, L"关闭标签");
         TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
         DestroyMenu(menu);
@@ -1850,11 +2049,48 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_TAB_ENDED: {
         Tab* t = findTab(s, static_cast<int>(wParam));
+        const bool linkLost = lParam != 0;
         if (t) {
             t->connected = false;
-            setStatus(t, "连接已关闭");
             if (t->proto) t->proto->close();
+            if (linkLost) {
+                // Keep this tab and every byte already rendered. Enter will
+                // reconnect in place rather than opening a new tab.
+                t->linkLost = true;
+                t->awaitingPassword = false;
+                t->pendingPassword.clear();
+                setStatus(t, linkLostStatus());
+                appendLineToTerminal(t, linkLostNotice());
+            } else {
+                t->linkLost = false;
+                setStatus(t, "连接已关闭");
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_SCRIPT_LOG: {
+        auto* text = reinterpret_cast<std::string*>(lParam);
+        Tab* t = findTab(s, static_cast<int>(wParam));
+        if (text) { if (t) appendLineToTerminal(t, *text); delete text; }
+        RECT termOnly = termRectOf(s);
+        InvalidateRect(hwnd, &termOnly, FALSE);
+        return 0;
+    }
+    case WM_SCRIPT_SEND: {
+        auto* text = reinterpret_cast<std::string*>(lParam);
+        Tab* t = findTab(s, static_cast<int>(wParam));
+        if (text) {
+            if (t && t->connected && t->proto)
+                t->proto->writeAll(text->data(), text->size());
+            delete text;
+        }
+        return 0;
+    }
+    case WM_SCRIPT_DONE: {
+        if (s) {
+            s->scriptRunning = false;
+            s->scriptCancel = false;
         }
         return 0;
     }
@@ -1939,6 +2175,10 @@ HMENU buildMenu() {
     AppendMenuW(tools, MF_STRING, IDM_BROADCAST, L"广播输入\tCtrl+Shift+B");
     AppendMenuW(tools, MF_STRING, IDM_PALETTE, L"命令面板\tCtrl+Shift+P");
     AppendMenuW(tools, MF_STRING, IDM_LOG, L"开始/停止日志\tCtrl+Shift+L");
+    AppendMenuW(tools, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(tools, MF_STRING, IDM_SCRIPT_MANAGER, L"脚本管理器...");
+    AppendMenuW(tools, MF_STRING, IDM_SCRIPT_RUN, L"运行脚本\tCtrl+Shift+R");
+    AppendMenuW(tools, MF_STRING, IDM_SCRIPT_STOP, L"停止脚本\tCtrl+Shift+Q");
     AppendMenuW(tools, MF_STRING, IDM_SNIPPETS, L"快捷命令说明");
     HMENU help = CreatePopupMenu();
     AppendMenuW(help, MF_STRING, IDM_ABOUT, L"关于 TermX");
@@ -1963,6 +2203,8 @@ HACCEL buildAccelerators() {
         {FCONTROL | FSHIFT | FVIRTKEY, 'P', IDM_PALETTE},
         {FCONTROL | FSHIFT | FVIRTKEY, 'B', IDM_BROADCAST},
         {FCONTROL | FSHIFT | FVIRTKEY, 'L', IDM_LOG},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'R', IDM_SCRIPT_RUN},
+        {FCONTROL | FSHIFT | FVIRTKEY, 'Q', IDM_SCRIPT_STOP},
         {FVIRTKEY, VK_F11, IDM_FULLSCREEN}
     };
     return CreateAcceleratorTableW(accels, static_cast<int>(sizeof(accels) / sizeof(accels[0])));

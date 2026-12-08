@@ -8,7 +8,8 @@ enum MenuId {
     IDM_COPY, IDM_PASTE, IDM_SELECT_ALL, IDM_FIND, IDM_CLEAR,
     IDM_THEME_DARK, IDM_THEME_LIGHT, IDM_THEME_SOLARIZED, IDM_FONT, IDM_FULLSCREEN,
     IDM_BROADCAST, IDM_PALETTE, IDM_LOG, IDM_SNIPPETS, IDM_ABOUT,
-    IDM_LOCAL, IDM_EDIT_TAB, IDM_RECONNECT_TAB, IDM_DUPLICATE_TAB
+    IDM_LOCAL, IDM_EDIT_TAB, IDM_RECONNECT_TAB, IDM_DUPLICATE_TAB,
+    IDM_SCRIPT_MANAGER, IDM_SCRIPT_RUN, IDM_SCRIPT_STOP
 };
 
 // Pure policy: whether a menu command is applicable in the current state.
@@ -29,6 +30,8 @@ inline bool menuItemEnabled(int id, bool hasTab) {
     case IDM_CLEAR:
     case IDM_BROADCAST:
     case IDM_LOG:
+    case IDM_SCRIPT_RUN:
+    case IDM_SCRIPT_STOP:
         return hasTab;
     // Global commands that are always meaningful.
     default:

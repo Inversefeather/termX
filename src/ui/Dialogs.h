@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "core/Config.h"
 #include "core/Types.h"
 
 namespace tx {
@@ -20,6 +21,13 @@ bool showConnectionDialog(HINSTANCE hInst, HWND parent, SessionProfile& profile,
 SessionAction showSessionManager(HINSTANCE hInst, HWND parent,
                                  const std::vector<SessionProfile>& sessions,
                                  int& selectedIndex, std::string& err);
+
+// Imported automation script manager. Adds/removes scripts; `run` executes the
+// selected one on the active terminal.
+enum class ScriptAction { None, Import, Delete, Run, Close };
+ScriptAction showScriptManager(HINSTANCE hInst, HWND parent,
+                               std::vector<ScriptProfile>& scripts,
+                               int& selectedIndex, std::string& err);
 
 bool showFindDialog(HINSTANCE hInst, HWND parent, std::wstring& query, bool& forward);
 

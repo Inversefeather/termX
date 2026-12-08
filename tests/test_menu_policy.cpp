@@ -17,7 +17,7 @@ int main() {
     const int sessionOnly[] = {
         IDM_EDIT_TAB, IDM_RECONNECT_TAB, IDM_DUPLICATE_TAB, IDM_DISCONNECT,
         IDM_CLOSE_TAB, IDM_COPY, IDM_PASTE, IDM_SELECT_ALL, IDM_FIND,
-        IDM_CLEAR, IDM_BROADCAST, IDM_LOG
+        IDM_CLEAR, IDM_BROADCAST, IDM_LOG, IDM_SCRIPT_RUN, IDM_SCRIPT_STOP
     };
     bool allDisabled = true;
     for (int id : sessionOnly)
@@ -32,7 +32,7 @@ int main() {
     const int alwaysOn[] = {
         IDM_NEW, IDM_LOCAL, IDM_MANAGER, IDM_EXIT, IDM_THEME_DARK,
         IDM_THEME_LIGHT, IDM_THEME_SOLARIZED, IDM_FONT, IDM_FULLSCREEN,
-        IDM_PALETTE, IDM_SNIPPETS, IDM_ABOUT
+        IDM_PALETTE, IDM_SNIPPETS, IDM_ABOUT, IDM_SCRIPT_MANAGER
     };
     bool globalAlways = true;
     for (int id : alwaysOn) {

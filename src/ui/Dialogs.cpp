@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "Version.h"
+#include "core/ScriptEngine.h"
 #include "core/StringUtil.h"
 #include "ui/Theme.h"
 #include "ui/resource.h"
@@ -833,6 +834,77 @@ SessionAction showSessionManager(HINSTANCE hInst, HWND parent,
     selectedIndex = s.selected;
     err = s.err;
     return s.action;
+}
+
+// ------------------------------------------------------------ Script manager
+
+enum ScriptField { SFLD_LIST = 300, SFLD_IMPORT, SFLD_DELETE, SFLD_RUN, SFLD_CLOSE };
+
+struct ScriptState : DlgBase {
+    std::vector<ScriptProfile>* scripts = nullptr;
+    int selected = -1;
+    ScriptAction action = ScriptAction::Close;
+};
+
+LRESULT CALLBACK scriptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    ScriptState* st = reinterpret_cast<ScriptState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!st) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    LRESULT themed = 0;
+    if (dialogColors(hwnd, msg, wParam, lParam, themed)) return themed;
+    if (msg == WM_DRAWITEM) { drawDialogButton(reinterpret_cast<DRAWITEMSTRUCT*>(lParam)); return 0; }
+    if (msg == WM_COMMAND) {
+        const int id = LOWORD(wParam);
+        const int code = HIWORD(wParam);
+        if (id == SFLD_LIST && code == LBN_SELCHANGE) {
+            st->selected = static_cast<int>(SendMessageW(GetDlgItem(hwnd, SFLD_LIST), LB_GETCURSEL, 0, 0));
+            return 0;
+        }
+        if (id == SFLD_LIST && code == LBN_DBLCLK) {
+            st->selected = static_cast<int>(SendMessageW(GetDlgItem(hwnd, SFLD_LIST), LB_GETCURSEL, 0, 0));
+            st->action = ScriptAction::Run;
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (id == SFLD_IMPORT) { st->action = ScriptAction::Import; DestroyWindow(hwnd); return 0; }
+        if (id == SFLD_DELETE) { st->action = ScriptAction::Delete; DestroyWindow(hwnd); return 0; }
+        if (id == SFLD_RUN) { st->action = ScriptAction::Run; DestroyWindow(hwnd); return 0; }
+        if (id == SFLD_CLOSE) { st->action = ScriptAction::Close; DestroyWindow(hwnd); return 0; }
+    }
+    if (msg == WM_CLOSE) { st->action = ScriptAction::Close; DestroyWindow(hwnd); return 0; }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+ScriptAction showScriptManager(HINSTANCE hInst, HWND parent,
+                               std::vector<ScriptProfile>& scripts,
+                               int& selectedIndex, std::string& err) {
+    ScriptState st;
+    st.hInst = hInst; st.parent = parent; st.scripts = &scripts;
+    HWND hwnd = createDialogWindow(hInst, parent, L"TermXScriptDlg", scriptProc,
+                                   L"脚本管理器", 620, 440, &st);
+    HWND list = makeControl(hInst, hwnd, L"ListBox", L"", 12, 12, 596, 330,
+                            LBS_NOTIFY | LBS_HASSTRINGS | WS_BORDER | WS_VSCROLL, SFLD_LIST);
+    for (const auto& sp : scripts) {
+        const std::string line = sp.name + "  [" +
+                                 scriptFormatName(detectScriptFormat(sp.path)) + "]  " +
+                                 sp.path;
+        SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8ToWide(line).c_str()));
+    }
+    if (selectedIndex >= 0 && selectedIndex < static_cast<int>(scripts.size()))
+        SendMessageW(list, LB_SETCURSEL, selectedIndex, 0);
+    else if (!scripts.empty())
+        SendMessageW(list, LB_SETCURSEL, 0, 0);
+    st.selected = selectedIndex;
+
+    struct Btn { const wchar_t* text; int id; int x; };
+    const Btn buttons[] = {{L"导入脚本", SFLD_IMPORT, 12}, {L"删除", SFLD_DELETE, 108},
+                           {L"运行", SFLD_RUN, 204}, {L"关闭", SFLD_CLOSE, 516}};
+    for (const auto& b : buttons)
+        makeControl(hInst, hwnd, L"Button", b.text, b.x, 356, 88, 28, 0, b.id);
+
+    runModal(hwnd, parent);
+    selectedIndex = st.selected;
+    err.clear();
+    return st.action;
 }
 
 bool showFindDialog(HINSTANCE hInst, HWND parent, std::wstring& query, bool& forward) {

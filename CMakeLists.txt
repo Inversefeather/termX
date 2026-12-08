@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TermX VERSION 1.2.6 LANGUAGES CXX)
+project(TermX VERSION 1.3.0 LANGUAGES CXX)
 
 # Semantic version: project() VERSION is the single source of truth.
 # Generate a C++ header and a Windows VERSIONINFO resource from it.

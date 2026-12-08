@@ -7,8 +7,15 @@
 
 namespace tx {
 
+struct ScriptProfile {
+    std::string id;
+    std::string name;         // display name
+    std::string path;         // absolute path to the script file
+};
+
 struct AppConfig {
     std::vector<SessionProfile> sessions;
+    std::vector<ScriptProfile> scripts; // imported automation scripts
     std::string theme = "dark";        // dark / light / solarized
     std::string fontName = "Cascadia Mono";
     int fontSize = 16;

@@ -226,6 +226,22 @@ SessionProfile jsonToSession(const Json::Value& obj) {
     return p;
 }
 
+Json::Value scriptToJson(const ScriptProfile& sp) {
+    Json::Value obj(Json::objectValue);
+    obj["id"] = sp.id;
+    obj["name"] = sp.name;
+    obj["path"] = sp.path;
+    return obj;
+}
+
+ScriptProfile jsonToScript(const Json::Value& obj) {
+    ScriptProfile sp;
+    sp.id = jstr(obj, "id");
+    sp.name = jstr(obj, "name");
+    sp.path = jstr(obj, "path");
+    return sp;
+}
+
 Json::Value configToJson(const AppConfig& cfg) {
     Json::Value root(Json::objectValue);
     Json::Value sessions(Json::arrayValue);
@@ -233,6 +249,12 @@ Json::Value configToJson(const AppConfig& cfg) {
         sessions.append(sessionToJson(p));
     }
     root["sessions"] = sessions;
+
+    Json::Value scripts(Json::arrayValue);
+    for (const ScriptProfile& sp : cfg.scripts) {
+        scripts.append(scriptToJson(sp));
+    }
+    root["scripts"] = scripts;
 
     root["theme"] = cfg.theme;
     root["fontName"] = cfg.fontName;
@@ -255,6 +277,11 @@ void jsonToConfig(const Json::Value& root, AppConfig& cfg) {
     if (root.isObject() && root.isMember("sessions") && root["sessions"].isArray()) {
         for (const Json::Value& s : root["sessions"]) {
             cfg.sessions.push_back(jsonToSession(s));
+        }
+    }
+    if (root.isObject() && root.isMember("scripts") && root["scripts"].isArray()) {
+        for (const Json::Value& sp : root["scripts"]) {
+            cfg.scripts.push_back(jsonToScript(sp));
         }
     }
     cfg.theme = jstr(root, "theme", cfg.theme);
