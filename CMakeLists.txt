@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TermX VERSION 1.4.1 LANGUAGES CXX)
+project(TermX VERSION 1.4.2 LANGUAGES CXX)
 
 # Semantic version: project() VERSION is the single source of truth.
 # Generate a C++ header and a Windows VERSIONINFO resource from it.
@@ -71,14 +71,28 @@ target_link_libraries(TermX PRIVATE
   ${LIBSSH2_LIBRARIES} ssl crypto ${JSONCPP_LIBRARIES})
 target_link_options(TermX PRIVATE -municode -static-libgcc -static-libstdc++)
 
-# Stage runtime DLLs into bin/tests/ before any test executable is linked.
-add_custom_target(tx_test_deps ALL
-  COMMAND "${CMAKE_COMMAND}"
-          "-DTX_SOURCE_DIR=${TX_BIN_DIR}"
-          "-DTX_TEST_DIR=${TX_TEST_DIR}"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/copy_runtime_deps.cmake"
+# Collect all non-system runtime DLLs (including transitive ones such as
+# libgcc_s_seh-1.dll) and mirror them into both output directories.
+find_program(TX_OBJDUMP NAMES objdump REQUIRED)
+find_program(TX_PYTHON NAMES python python3 REQUIRED)
+get_filename_component(TX_TOOLCHAIN_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+
+set(TX_DEP_SEARCH_ARGS "--search" "${TX_TOOLCHAIN_BIN}")
+foreach(dir ${LIBSSH2_LIBRARY_DIRS} ${JSONCPP_LIBRARY_DIRS})
+  if(EXISTS "${dir}")
+    list(APPEND TX_DEP_SEARCH_ARGS "--search" "${dir}")
+  endif()
+endforeach()
+
+add_custom_target(tx_runtime_deps ALL
+  COMMAND "${TX_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/collect_runtime_deps.py"
+          --bin "${TX_BIN_DIR}"
+          --test-dir "${TX_TEST_DIR}"
+          --objdump "${TX_OBJDUMP}"
+          ${TX_DEP_SEARCH_ARGS}
   VERBATIM
-  COMMENT "Staging runtime DLLs for test executables")
+  COMMENT "Collecting runtime DLL dependencies")
+add_dependencies(tx_runtime_deps TermX)
 
 set(TX_TEST_SOURCES ${TX_APP_SOURCES})
 list(REMOVE_ITEM TX_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
@@ -97,7 +111,7 @@ foreach(test_file ${TX_TEST_FILES})
     ws2_32 crypt32 shell32 user32 gdi32 comdlg32 advapi32 dwmapi
     ${LIBSSH2_LIBRARIES} ssl crypto ${JSONCPP_LIBRARIES})
   target_link_options(${test_name} PRIVATE -static-libgcc -static-libstdc++)
-  add_dependencies(${test_name} tx_test_deps)
+  add_dependencies(${test_name} tx_runtime_deps)
   set_target_properties(${test_name} PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${TX_TEST_DIR}")
 endforeach()
