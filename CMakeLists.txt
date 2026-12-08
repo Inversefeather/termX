@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TermX VERSION 1.4.0 LANGUAGES CXX)
+project(TermX VERSION 1.4.1 LANGUAGES CXX)
 
 # Semantic version: project() VERSION is the single source of truth.
 # Generate a C++ header and a Windows VERSIONINFO resource from it.
@@ -9,6 +9,12 @@ configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/Version.h.in"
                "${TX_GENERATED_DIR}/Version.h" @ONLY)
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/resources/Version.rc.in"
                "${CMAKE_CURRENT_BINARY_DIR}/Version.rc" @ONLY)
+
+# bin/ holds only shipped artifacts (TermX.exe + runtime DLLs).
+# bin/tests/ holds test executables and their staged DLL copies.
+set(TX_BIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/bin")
+set(TX_TEST_DIR "${TX_BIN_DIR}/tests")
+file(MAKE_DIRECTORY "${TX_BIN_DIR}" "${TX_TEST_DIR}")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,6 +71,15 @@ target_link_libraries(TermX PRIVATE
   ${LIBSSH2_LIBRARIES} ssl crypto ${JSONCPP_LIBRARIES})
 target_link_options(TermX PRIVATE -municode -static-libgcc -static-libstdc++)
 
+# Stage runtime DLLs into bin/tests/ before any test executable is linked.
+add_custom_target(tx_test_deps ALL
+  COMMAND "${CMAKE_COMMAND}"
+          "-DTX_SOURCE_DIR=${TX_BIN_DIR}"
+          "-DTX_TEST_DIR=${TX_TEST_DIR}"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/copy_runtime_deps.cmake"
+  VERBATIM
+  COMMENT "Staging runtime DLLs for test executables")
+
 set(TX_TEST_SOURCES ${TX_APP_SOURCES})
 list(REMOVE_ITEM TX_TEST_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp)
 file(GLOB TX_TEST_FILES ${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp)
@@ -82,9 +97,10 @@ foreach(test_file ${TX_TEST_FILES})
     ws2_32 crypt32 shell32 user32 gdi32 comdlg32 advapi32 dwmapi
     ${LIBSSH2_LIBRARIES} ssl crypto ${JSONCPP_LIBRARIES})
   target_link_options(${test_name} PRIVATE -static-libgcc -static-libstdc++)
+  add_dependencies(${test_name} tx_test_deps)
   set_target_properties(${test_name} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin)
+    RUNTIME_OUTPUT_DIRECTORY "${TX_TEST_DIR}")
 endforeach()
 
 set_target_properties(TermX PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin)
+  RUNTIME_OUTPUT_DIRECTORY "${TX_BIN_DIR}")
