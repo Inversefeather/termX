@@ -1,8 +1,11 @@
 #include "core/Terminal.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -307,6 +310,192 @@ void testDecPrivateAndModes() {
     CHECK(t.title().empty());
 }
 
+void testFullCsiSet() {
+    tx::Terminal t(10, 10, 50);
+    feedStr(t, "\x1b[3;7H");
+    CHECK(t.cursorX() == 6 && t.cursorY() == 2);
+
+    // VPA (`d`) / HPA (`) / VPR (`e`) / CHA (`G`)
+    feedStr(t, "\x1b[2d\x1b[4`\x1b[2e\x1b[2G");
+    CHECK(t.cursorX() == 1 && t.cursorY() == 3);
+
+    // ECH (`X`) blanks cells without moving the cursor.
+    feedStr(t, "\x1b[Habcd\x1b[1;2H\x1b[2X");
+    CHECK(t.cell(0, 0).ch == L'a');
+    CHECK(t.cell(1, 0).ch == L' ');
+    CHECK(t.cell(2, 0).ch == L' ');
+    CHECK(t.cell(3, 0).ch == L'd');
+
+    // ICH (`@`) inserts, DCH (`P`) deletes.
+    tx::Terminal t2(8, 2);
+    feedStr(t2, "abcdefgh\x1b[1;3H\x1b[2@");
+    CHECK(t2.lineText(0) == L"ab  cdef");
+    feedStr(t2, "\x1b[1;3H\x1b[2P");
+    CHECK(t2.lineText(0) == L"abcdef");
+
+    // IL (`L`) / DL (`M`) operate inside the scrolling region.
+    tx::Terminal t3(6, 4);
+    feedStr(t3, "AAAAAA\r\nBBBBBB\r\nCCCCCC");
+    feedStr(t3, "\x1b[2;2H\x1b[L");
+    CHECK(t3.lineText(1).empty());
+    feedStr(t3, "\x1b[M");
+    CHECK(t3.lineText(1) == L"BBBBBB");
+
+    // SU (`S`) / SD (`T`)
+    tx::Terminal t4(4, 3, 20);
+    feedStr(t4, "AAAA\r\nBBBB\r\nCCCC");
+    feedStr(t4, "\x1b[1S");
+    CHECK(t4.lineText(0) == L"BBBB");
+    feedStr(t4, "\x1b[1T");
+    CHECK(t4.lineText(2) == L"CCCC");
+
+    // DEC private selective erase preserves protected cells only; without
+    // protected cells it behaves exactly like a normal erase.
+    tx::Terminal t5(6, 2);
+    feedStr(t5, "abcdef\x1b[H\x1b[?1K");
+    CHECK(t5.lineText(0) == L" bcdef");
+
+    // DECCOLM: 80 <-> 132 columns, screen cleared and cursor homed.
+    tx::Terminal t6(80, 3);
+    feedStr(t6, "hello\x1b[?3h");
+    CHECK(t6.cols() == 132);
+    CHECK(t6.cursorX() == 0 && t6.cursorY() == 0);
+    CHECK(t6.lineText(0).empty());
+    feedStr(t6, "\x1b[?3l");
+    CHECK(t6.cols() == 80);
+
+    // DECSCUSR: CSI Ps SP q selects block / underline / bar.
+    feedStr(t6, "\x1b[3 q");
+    CHECK(t6.cursorStyle() == 3);
+    feedStr(t6, "\x1b[5 q");
+    CHECK(t6.cursorStyle() == 5);
+}
+
+void testDeviceReports() {
+    tx::Terminal t(20, 10);
+    feedStr(t, "\x1b[3;5H\x1b[6n");
+    std::vector<std::string> out;
+    CHECK(t.takeResponses(out) == 1);
+    CHECK(out[0] == "\x1b[3;5R");
+
+    feedStr(t, "\x1b[c");
+    out.clear();
+    t.takeResponses(out);
+    CHECK(out.size() == 1 && out[0] == "\x1b[?1;2c");
+
+    feedStr(t, "\x1b[x");
+    out.clear();
+    t.takeResponses(out);
+    CHECK(out.size() == 1 && out[0] == "\x1b[1;2;1;1;0;0;0y");
+}
+
+void testSgrExtensions() {
+    tx::Terminal t(4, 2);
+    feedStr(t, "\x1b[1;2;4;5;7;8;9mA");
+    const uint16_t all = tx::Terminal::AttrBold | tx::Terminal::AttrFaint |
+                         tx::Terminal::AttrUnderline | tx::Terminal::AttrBlink |
+                         tx::Terminal::AttrReverse | tx::Terminal::AttrHidden |
+                         tx::Terminal::AttrStrike;
+    CHECK(t.cell(0, 0).attr == all);
+    feedStr(t, "\x1b[21;22;24;25;27;28;29mB");
+    CHECK(t.cell(1, 0).attr == 0);
+}
+
+void testOscLinkAndClipboard() {
+    tx::Terminal t(20, 2);
+    feedStr(t, "\x1b]8;;https://example.com\x07link\x1b]8;;\x07tail");
+    CHECK(t.cell(0, 0).linkId != 0);
+    CHECK(t.cellLink(0, 0) == L"https://example.com");
+    CHECK(t.cell(4, 0).linkId == 0);
+    CHECK(t.cellLink(4, 0).empty());
+    CHECK(t.lineText(0) == L"linktail");
+
+    tx::Terminal c(4, 2);
+    std::vector<std::string> out;
+    feedStr(c, "\x1b]52;c;aGVsbG8=\x07");
+    CHECK(c.takeClipboardWrites(out) == 0); // off by default
+    c.setOsc52Enabled(true);
+    feedStr(c, "\x1b]52;c;aGVsbG8=\x07");
+    CHECK(c.takeClipboardWrites(out) == 1);
+    CHECK(out.size() == 1 && out[0] == "hello");
+}
+
+void testGraphemeWidths() {
+    // VS16 forces emoji presentation (wide) on the preceding code point.
+    tx::Terminal t(10, 2);
+    feedStr(t, "A\xEF\xB8\x8F" "B");
+    CHECK(t.cell(0, 0).ch == L'A');
+    CHECK(t.cell(2, 0).ch == L'B');
+
+    // VS15 forces text presentation (narrow) on a CJK ideograph.
+    tx::Terminal t2(10, 2);
+    feedStr(t2, "\xE4\xB8\xAD\xEF\xB8\x8E" "B");
+    CHECK(t2.cell(1, 0).ch == L'B');
+
+    // ZWJ emoji sequence occupies one wide cluster; trailing 'X' follows it.
+    tx::Terminal t3(10, 2);
+    feedStr(t3, "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9" "X");
+    CHECK(t3.cell(0, 0).ch == static_cast<wchar_t>(0xD83D));
+    CHECK(t3.cell(2, 0).ch == L'X');
+
+    // Two regional indicators form one wide flag.
+    tx::Terminal t4(10, 2);
+    feedStr(t4, "\xF0\x9F\x87\xA8\xF0\x9F\x87\xB3" "X");
+    CHECK(t4.cell(2, 0).ch == L'X');
+}
+
+void testDirtyRowsAndSnapshots() {
+    tx::Terminal t(8, 4, 50);
+    std::vector<int> rows;
+    t.takeDirtyRows(rows); // clear the initial all-dirty set
+    feedStr(t, "A\r\nB");
+    rows.clear();
+    CHECK(t.takeDirtyRows(rows) == 2);
+    CHECK(rows[0] == 0 && rows[1] == 1);
+    rows.clear();
+    CHECK(t.takeDirtyRows(rows) == 0);
+
+    // line() returns a snapshot: mutating the returned vector cannot affect
+    // the emulator, which is what makes UI-thread rendering race-free.
+    std::vector<tx::Terminal::Cell> copy = t.line(0);
+    copy[0].ch = L'Z';
+    CHECK(t.cell(0, 0).ch == L'A');
+
+    // Feed from a worker thread while the UI thread takes snapshots.
+    tx::Terminal r(40, 10, 500);
+    std::atomic<bool> done{false};
+    std::thread writer([&]() {
+        for (int i = 0; i < 500; ++i) {
+            const std::string s = "row" + std::to_string(i) + "\r\n";
+            r.feed(s.data(), s.size());
+        }
+        done = true;
+    });
+    while (!done.load()) {
+        for (int y = 0; y < 10; ++y) {
+            const std::vector<tx::Terminal::Cell> snapshot = r.line(y);
+            (void)snapshot.size();
+        }
+    }
+    writer.join();
+    CHECK(r.scrollOffset() == 0);
+}
+
+void testResizeAlternatePreservesScrollback() {
+    tx::Terminal t(4, 2, 50);
+    feedStr(t, "AAAA\r\nBBBB\r\nCCCC");
+    CHECK(t.maxScrollOffset() == 1);
+    feedStr(t, "\x1b[?1049h");
+    feedStr(t, "ALT");
+    t.resize(8, 2);
+    CHECK(t.lineText(0) == L"ALT");
+    CHECK(t.maxScrollOffset() == 1);
+    feedStr(t, "\x1b[?1049l");
+    CHECK(t.lineText(0) == L"BBBB");
+    CHECK(t.lineText(1) == L"CCCC");
+    CHECK(t.cols() == 8);
+}
+
 } // namespace
 
 int main() {
@@ -322,6 +511,13 @@ int main() {
     runTest("resize 重排", testResize);
     runTest("长行折行不丢字节 (long line wrap)", testLongLineNoLoss);
     runTest("DEC 私有模式与 ESC 序列", testDecPrivateAndModes);
+    runTest("完整 CSI 指令集", testFullCsiSet);
+    runTest("设备应答 (DSR/DA/DECREQTPARM)", testDeviceReports);
+    runTest("扩展 SGR 属性", testSgrExtensions);
+    runTest("OSC 8 链接与 OSC 52 剪贴板", testOscLinkAndClipboard);
+    runTest("字形簇宽度 (VS/ZWJ/RI)", testGraphemeWidths);
+    runTest("脏行追踪与线程安全快照", testDirtyRowsAndSnapshots);
+    runTest("备用屏 resize 保留回滚", testResizeAlternatePreservesScrollback);
 
     if (gFailures == 0) {
         std::printf("\nAll tests passed.\n");

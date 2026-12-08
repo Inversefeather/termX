@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <commctrl.h>
 
 #include <algorithm>
@@ -33,6 +34,7 @@
 #include "ui/MenuPolicy.h"
 #include "ui/ReconnectPolicy.h"
 #include "ui/StatusPolicy.h"
+#include "ui/TerminalView.h"
 #include "ui/resource.h"
 
 namespace tx {
@@ -51,6 +53,12 @@ constexpr UINT WM_SCRIPT_DONE = WM_APP + 4;   // script finished / cancelled
 constexpr UINT WM_SCRIPT_LOG = WM_APP + 5;    // script wants a line in terminal
 constexpr UINT WM_SCRIPT_SEND = WM_APP + 6;   // script injects keys into a tab
 constexpr UINT WM_RESIZE_SYNC = WM_APP + 7;   // late PTY size re-sync after first output
+
+// Dragging a window produces a burst of WM_SIZE. Reflowing every message is
+// both expensive and visually jumpy; commit once 150ms after the last size.
+constexpr UINT_PTR kResizeDebounceTimer = 0x544D31; // "TM1"
+constexpr UINT kResizeDebounceMs = 150;
+constexpr UINT_PTR kBlinkTimer = 0x544D32; // "TM2" - 500ms cursor blink
 
 constexpr int kTabLeft = 6;
 constexpr int kTabWidth = 168;
@@ -151,6 +159,8 @@ struct State {
     RECT savedRect{};
     bool suppressChar = false;
     Utf16Input textInput;             // joins WM_CHAR surrogate pairs
+    // DirectWrite/Direct2D renderer. Null when D2D/DWrite is unavailable.
+    std::unique_ptr<TerminalView> termView;
     // Script engine: a single script runs at a time against the active tab.
     std::atomic<bool> scriptRunning{false};
     std::atomic<bool> scriptCancel{false};
@@ -445,11 +455,33 @@ void recomputeMetrics(State* s) {
                                       s->cellW, s->cellH);
     s->cols = grid.cols;
     s->rows = grid.rows;
+    // Debounce the expensive buffer reflow and PTY resize. Font metrics and
+    // layout above still update immediately so the window never looks stale.
+    KillTimer(s->hwnd, kResizeDebounceTimer);
+    SetTimer(s->hwnd, kResizeDebounceTimer, kResizeDebounceMs, nullptr);
+    InvalidateRect(s->hwnd, nullptr, TRUE);
+}
+
+void syncTerminalView(State* s) {
+    if (!s->termView) return;
+    TerminalView::Options o = s->termView->options();
+    o.cellW = s->cellW;
+    o.cellH = s->cellH;
+    o.fontSize = static_cast<float>(std::max(6, s->cfg.fontSize));
+    o.fontFamily = utf8ToWide(s->cfg.fontName);
+    o.theme = s->themeIdx == 1 ? TerminalView::Theme::Light
+            : s->themeIdx == 2 ? TerminalView::Theme::Solarized
+                               : TerminalView::Theme::Dark;
+    s->termView->setOptions(o);
+}
+
+void applyTerminalResize(State* s) {
     for (auto& t : s->tabs) {
-        if (t->term) t->term->resize(s->cols, s->rows);
+        if (t->term && (t->term->cols() != s->cols || t->term->rows() != s->rows))
+            t->term->resize(s->cols, s->rows);
         if (t->connected && t->proto) t->proto->resize(s->cols, s->rows);
     }
-    InvalidateRect(s->hwnd, nullptr, TRUE);
+    InvalidateRect(s->hwnd, nullptr, FALSE);
 }
 
 // ------------------------------------------------------------------- drawing
@@ -720,9 +752,21 @@ void drawEmptyState(State* s, HDC dc, const RECT& area) {
     SelectObject(dc, oldFont);
 }
 
-void drawTerminal(State* s, HDC dc, const RECT& area, Tab* t) {
+void drawTerminal(State* s, HDC dc, const RECT& area, Tab* t,
+                  const RECT* clip = nullptr) {
     const Theme& th = kThemes[s->themeIdx];
-    RECT bgRect = area;
+    // DirectWrite/Direct2D path; falls back to the GDI renderer below when
+    // the offscreen target cannot be created.
+    if (s->termView && t && t->term) {
+        TerminalView::Options vo = s->termView->options();
+        const int style = t->term->cursorStyle();
+        vo.cursorShape = (style == 3 || style == 4) ? TerminalView::CursorShape::Underline
+                       : (style == 5 || style == 6) ? TerminalView::CursorShape::Bar
+                                                    : TerminalView::CursorShape::Block;
+        s->termView->setOptions(vo);
+        if (s->termView->render(dc, area, *t->term, clip)) return;
+    }
+    RECT bgRect = clip ? *clip : area;
     FillRect(dc, &bgRect, colorBrush(th.bg));
     if (!t || !t->term) {
         drawEmptyState(s, dc, area);
@@ -738,7 +782,10 @@ void drawTerminal(State* s, HDC dc, const RECT& area, Tab* t) {
     std::vector<uint8_t> selFlags(static_cast<size_t>(s->cols), 0);
     bool hasSelection = t->term->hasSelection();
     for (int row = 0; row < s->rows; ++row) {
-        const auto& line = t->term->line(row);
+        const int rowTop = area.top + row * s->cellH;
+        if (clip && (rowTop + s->cellH <= clip->top || rowTop >= clip->bottom)) continue;
+        // line() returns a snapshot: safe while the reader thread feeds text.
+        const std::vector<Terminal::Cell> line = t->term->line(row);
         if (hasSelection) {
             for (int col = 0; col < s->cols; ++col)
                 selFlags[static_cast<size_t>(col)] = inSelection(t, col, row) ? 1 : 0;
@@ -778,7 +825,7 @@ void drawTerminal(State* s, HDC dc, const RECT& area, Tab* t) {
             SetBkColor(dc, toColorRef(bg));
             SelectObject(dc, bold ? s->boldFont : s->font);
             TextOutW(dc, rx, ry, run.data(), static_cast<int>(run.size()));
-            if (attr & (Terminal::AttrUnderline | Terminal::AttrStrike)) {
+            if ((attr & (Terminal::AttrUnderline | Terminal::AttrStrike)) || c.linkId != 0) {
                 HPEN pen = CreatePen(PS_SOLID, 1, toColorRef(fg));
                 HPEN oldPen = static_cast<HPEN>(SelectObject(dc, pen));
                 int ly = (attr & Terminal::AttrUnderline) ? ry + s->cellH - 2 : ry + s->cellH / 2;
@@ -796,6 +843,7 @@ void drawTerminal(State* s, HDC dc, const RECT& area, Tab* t) {
         t->term->cursorX() >= 0 && t->term->cursorX() < s->cols) {
         int cx = area.left + t->term->cursorX() * s->cellW;
         int cy = y0 + t->term->cursorY() * s->cellH;
+        if (clip && (cy + s->cellH <= clip->top || cy >= clip->bottom)) return;
         RECT cr{cx, cy, cx + s->cellW, cy + s->cellH};
         FillRect(dc, &cr, colorBrush(th.cursor));
         const auto& cell = t->term->cell(t->term->cursorX(), t->term->cursorY());
@@ -880,7 +928,7 @@ void paint(State* s) {
     RECT termRect{0, s->tabHeight, w, h - s->statusHeight};
     RECT statusRect{0, h - s->statusHeight, w, h};
     if (rectsOverlap(dirty, tabRect)) drawTabs(s, mem, tabRect);
-    if (rectsOverlap(dirty, termRect)) drawTerminal(s, mem, termRect, activeTab(s));
+    if (rectsOverlap(dirty, termRect)) drawTerminal(s, mem, termRect, activeTab(s), &dirty);
     if (rectsOverlap(dirty, statusRect)) drawStatus(s, mem, statusRect);
 
     BitBlt(hdc, dirty.left, dirty.top,
@@ -1027,6 +1075,7 @@ void openSession(State* s, const SessionProfile& profile) {
     tab->profile = profile;
     tab->decoder = StreamDecoder(profile.encoding);
     tab->term = std::make_shared<Terminal>(s->cols, s->rows);
+    tab->term->setOsc52Enabled(s->cfg.allowOsc52);
     tab->proto = makeProtocolFor(profile);
     tab->status = "连接中...";
     if (!tab->proto) {
@@ -1215,6 +1264,24 @@ void sendData(State* s, const std::string& data) {
 
 // ---------------------------------------------------------------- clipboard
 
+void writeClipboardUtf8(const std::string& utf8) {
+    const std::wstring text = utf8ToWide(utf8);
+    if (text.empty() || !OpenClipboard(nullptr)) return;
+    EmptyClipboard();
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
+    if (mem) {
+        wchar_t* p = static_cast<wchar_t*>(GlobalLock(mem));
+        if (p) {
+            memcpy(p, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(mem);
+            SetClipboardData(CF_UNICODETEXT, mem);
+        } else {
+            GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+}
+
 void copySelection(State* s) {
     Tab* t = activeTab(s);
     if (!t || !t->term->hasSelection()) return;
@@ -1241,7 +1308,13 @@ void pasteClipboard(State* s) {
         GlobalUnlock(h);
     }
     CloseClipboard();
-    if (!text.empty()) sendData(s, wideToUtf8(text));
+    if (text.empty()) return;
+    const std::string payload = wideToUtf8(text);
+    Tab* t = activeTab(s);
+    if (t && t->term && t->term->bracketedPasteMode())
+        sendData(s, "\x1b[200~" + payload + "\x1b[201~");
+    else
+        sendData(s, payload);
 }
 
 // -------------------------------------------------------------------- search
@@ -1298,6 +1371,7 @@ void setTheme(State* s, const std::string& name) {
     s->themeIdx = themeIndex(name.c_str());
     currentThemeIndex = s->themeIdx;
     applyTitleBarTheme(s->hwnd, kThemes[s->themeIdx]);
+    syncTerminalView(s);
     InvalidateRect(s->hwnd, nullptr, TRUE);
 }
 
@@ -1784,7 +1858,10 @@ void onCommand(State* s, WPARAM wParam) {
     case IDM_THEME_LIGHT: setTheme(s, "light"); break;
     case IDM_THEME_SOLARIZED: setTheme(s, "solarized"); break;
     case IDM_FONT:
-        if (showFontDialog(s->hInst, s->hwnd, s->cfg.fontName, s->cfg.fontSize)) recomputeMetrics(s);
+        if (showFontDialog(s->hInst, s->hwnd, s->cfg.fontName, s->cfg.fontSize)) {
+            recomputeMetrics(s);
+            syncTerminalView(s);
+        }
         break;
     case IDM_FULLSCREEN: {
         s->fullscreen = !s->fullscreen;
@@ -1805,6 +1882,12 @@ void onCommand(State* s, WPARAM wParam) {
     }
     case IDM_BROADCAST:
         s->cfg.broadcastInput = !s->cfg.broadcastInput;
+        InvalidateRect(s->hwnd, nullptr, TRUE);
+        break;
+    case IDM_OSC52:
+        s->cfg.allowOsc52 = !s->cfg.allowOsc52;
+        for (auto& t : s->tabs)
+            if (t->term) t->term->setOsc52Enabled(s->cfg.allowOsc52);
         InvalidateRect(s->hwnd, nullptr, TRUE);
         break;
     case IDM_PALETTE: {
@@ -1871,13 +1954,22 @@ void handleKeyDown(State* s, WPARAM wParam, bool shift) {
         }
     }
 
+    if (s->termView && t && t->term && shift && t->term->hasSelection() &&
+        s->termView->extendSelection(*t->term, static_cast<int>(wParam), true)) {
+        t->selStart = t->term->selectionStart();
+        t->selEnd = t->term->selectionEnd();
+        RECT termOnly = termRectOf(s);
+        InvalidateRect(s->hwnd, &termOnly, FALSE);
+        return;
+    }
+
     std::string seq;
     bool handled = true;
     switch (wParam) {
-    case VK_UP: seq = "\x1B[A"; break;
-    case VK_DOWN: seq = "\x1B[B"; break;
-    case VK_RIGHT: seq = "\x1B[C"; break;
-    case VK_LEFT: seq = "\x1B[D"; break;
+    case VK_UP: seq = (t && t->term && t->term->applicationCursorKeys()) ? "\x1BOA" : "\x1B[A"; break;
+    case VK_DOWN: seq = (t && t->term && t->term->applicationCursorKeys()) ? "\x1BOB" : "\x1B[B"; break;
+    case VK_RIGHT: seq = (t && t->term && t->term->applicationCursorKeys()) ? "\x1BOC" : "\x1B[C"; break;
+    case VK_LEFT: seq = (t && t->term && t->term->applicationCursorKeys()) ? "\x1BOD" : "\x1B[D"; break;
     case VK_HOME: seq = "\x1B[H"; break;
     case VK_END: seq = "\x1B[F"; break;
     case VK_PRIOR: seq = "\x1B[5~"; break;
@@ -2017,8 +2109,51 @@ void applyMenuState(HMENU menu) {
                              ? (MF_BYCOMMAND | MF_ENABLED)
                              : (MF_BYCOMMAND | MF_GRAYED);
             EnableMenuItem(menu, info.wID, flags);
+            if (info.wID == IDM_BROADCAST || info.wID == IDM_OSC52) {
+                const bool on = info.wID == IDM_BROADCAST ? s->cfg.broadcastInput
+                                                          : s->cfg.allowOsc52;
+                CheckMenuItem(menu, info.wID,
+                              MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+            }
         }
     }
+}
+
+// X10 / SGR mouse reporting for ?1000 / ?1002 / ?1006. Returns true when the
+// event was consumed by the remote application (no local selection).
+bool reportTerminalMouse(State* s, UINT kind, WPARAM wp, LPARAM lp) {
+    Tab* t = activeTab(s);
+    if (!t || !t->term || !t->connected || !t->proto) return false;
+    const int mode = t->term->mouseMode();
+    if (mode == 0) return false;
+    if (kind == WM_MOUSEMOVE) {
+        if (mode != 1002 && mode != 1006) return false;
+        if ((wp & MK_LBUTTON) == 0) return false;
+    }
+    const int x = static_cast<short>(LOWORD(lp));
+    const int y = static_cast<short>(HIWORD(lp));
+    const RECT r = termRectOf(s);
+    if (x < r.left || x >= r.right || y < r.top || y >= r.bottom) return false;
+    const int cx = (x - r.left) / s->cellW;
+    const int cy = (y - r.top) / s->cellH;
+    int button = (wp & MK_MBUTTON) ? 1 : ((wp & MK_RBUTTON) ? 2 : 0);
+    int cb = (wp & MK_SHIFT) ? 4 : 0;
+    if (wp & MK_CONTROL) cb |= 8;
+    if (kind == WM_MOUSEMOVE) cb |= 32;
+    const bool release = (kind == WM_LBUTTONUP);
+
+    std::string seq;
+    if (mode == 1006) {
+        seq = "\x1b[<" + std::to_string(cb) + ';' + std::to_string(cx + 1) +
+              ';' + std::to_string(cy + 1) + (release ? 'm' : 'M');
+    } else {
+        seq = "\x1b[M";
+        seq.push_back(static_cast<char>(std::min(255, 32 + cb + button + 1)));
+        seq.push_back(static_cast<char>(std::min(255, 32 + cx + 1)));
+        seq.push_back(static_cast<char>(std::min(255, 32 + cy + 1)));
+    }
+    t->proto->writeAll(seq.data(), seq.size());
+    return true;
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2081,7 +2216,11 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (!s) return 0;
         int x = static_cast<int>(LOWORD(lParam));
         int y = static_cast<int>(HIWORD(lParam));
-        if (y < 0 || y >= s->tabHeight) return 0;
+        if (y >= s->tabHeight) {   // terminal surface: right click pastes
+            pasteClipboard(s);
+            return 0;
+        }
+        if (y < 0) return 0;
         int stride = kTabWidth + kTabGap;
         int idx = (x - kTabLeft) / stride;
         int local = (x - kTabLeft) % stride;
@@ -2103,12 +2242,46 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         DestroyMenu(menu);
         return 0;
     }
-    case WM_LBUTTONDOWN:
-        if (s) handleMouseDown(s, static_cast<int>(LOWORD(lParam)), static_cast<int>(HIWORD(lParam)),
-                               (wParam & MK_SHIFT) != 0);
+    case WM_LBUTTONDOWN: {
+        if (!s) return 0;
+        const int x = static_cast<int>(LOWORD(lParam));
+        const int y = static_cast<int>(HIWORD(lParam));
+        Tab* t = activeTab(s);
+        if (s->termView && t && t->term) {
+            const std::wstring url = s->termView->hoveredLink(*t->term, termRectOf(s), x, y);
+            if (!url.empty()) {
+                ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                return 0;
+            }
+        }
+        if (!reportTerminalMouse(s, msg, wParam, lParam)) {
+            handleMouseDown(s, x, y, (wParam & MK_SHIFT) != 0);
+            if (s->termView && t && t->term && y >= s->tabHeight) {
+                static DWORD lastDown = 0;
+                static int lastX = -1000, lastY = -1000, clicks = 0;
+                const DWORD now = GetTickCount();
+                clicks = (now - lastDown <= GetDoubleClickTime() &&
+                          std::abs(x - lastX) < s->cellW &&
+                          std::abs(y - lastY) < s->cellH) ? clicks + 1 : 1;
+                lastDown = now; lastX = x; lastY = y;
+                const Terminal::Pos pos = s->termView->hitTest(termRectOf(s), x, y);
+                if (pos.y < t->term->rows() && pos.x < t->term->cols()) {
+                    if (clicks >= 3) s->termView->selectLine(*t->term, pos);
+                    else if (clicks == 2) s->termView->selectWord(*t->term, pos);
+                    if (clicks >= 2) {
+                        t->selStart = t->term->selectionStart();
+                        t->selEnd = t->term->selectionEnd();
+                        RECT termOnly = termRectOf(s);
+                        InvalidateRect(hwnd, &termOnly, FALSE);
+                    }
+                }
+            }
+        }
         return 0;
+    }
     case WM_LBUTTONUP: {
         if (s) {
+            reportTerminalMouse(s, msg, wParam, lParam);
             Tab* t = activeTab(s);
             if (t && t->selecting) { t->selecting = false; ReleaseCapture(); }
         }
@@ -2117,6 +2290,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_MOUSEMOVE: {
         static bool tracked = false;
         if (s) {
+            reportTerminalMouse(s, msg, wParam, lParam);
             int mx = static_cast<int>(LOWORD(lParam));
             int my = static_cast<int>(HIWORD(lParam));
             int hoverTab = -1;
@@ -2229,7 +2403,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(hwnd, &termOnly, FALSE);
             }
         }
-        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        bool onLink = false;
+        if (s && s->termView) {
+            Tab* t = activeTab(s);
+            if (t && t->term)
+                onLink = !s->termView->hoveredLink(*t->term, termRectOf(s),
+                    static_cast<int>(LOWORD(lParam)), static_cast<int>(HIWORD(lParam))).empty();
+        }
+        SetCursor(LoadCursorW(nullptr, onLink ? IDC_HAND : IDC_ARROW));
         return 0;
     }
     case WM_MOUSEWHEEL: {
@@ -2255,9 +2436,49 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         if (t && t->term && !chunk.empty())
             t->term->feed(chunk.data(), chunk.size());
-        // Only the terminal surface changed; leave tabs and status bar alone.
-        RECT termOnly = termRectOf(s);
-        InvalidateRect(hwnd, &termOnly, FALSE);
+
+        // Device reports (DSR/DA/DECREQTPARM) must go back to the connected
+        // protocol, never to the local terminal echo.
+        if (t && t->term) {
+            std::vector<std::string> replies;
+            if (t->term->takeResponses(replies) > 0 && t->connected && t->proto) {
+                for (const std::string& reply : replies)
+                    t->proto->writeAll(reply.data(), reply.size());
+            }
+            std::vector<std::string> clips;
+            if (t->term->takeClipboardWrites(clips) > 0) {
+                for (const std::string& clip : clips) writeClipboardUtf8(clip);
+            }
+        }
+
+        // Repaint only the rows the emulator reported as changed. This is the
+        // difference between smooth 100MB cat output and a full-surface repaint
+        // for every 8ms chunk.
+        std::vector<int> changedRows;
+        if (t && t->term) t->term->takeDirtyRows(changedRows);
+        if (t && t == activeTab(s) && !changedRows.empty()) {
+            const RECT termOnly = termRectOf(s);
+            for (int row : changedRows) {
+                if (row < 0 || row >= s->rows) continue;
+                RECT line{termOnly.left, termOnly.top + row * s->cellH,
+                          termOnly.right, termOnly.top + (row + 1) * s->cellH};
+                InvalidateRect(hwnd, &line, FALSE);
+            }
+        } else if (!t) {
+            RECT termOnly = termRectOf(s);
+            InvalidateRect(hwnd, &termOnly, FALSE);
+        }
+        return 0;
+    }
+    case WM_TIMER: {
+        if (s && wParam == kResizeDebounceTimer) {
+            KillTimer(hwnd, kResizeDebounceTimer);
+            applyTerminalResize(s);
+        } else if (s && wParam == kBlinkTimer && s->termView) {
+            s->termView->toggleBlink();
+            RECT termOnly = termRectOf(s);
+            InvalidateRect(hwnd, &termOnly, FALSE);
+        }
         return 0;
     }
     case WM_RESIZE_SYNC: {
@@ -2415,6 +2636,8 @@ HMENU buildMenu() {
     AppendMenuW(tools, MF_STRING, IDM_SCRIPT_MANAGER, L"脚本管理器...");
     AppendMenuW(tools, MF_STRING, IDM_SCRIPT_RUN, L"运行脚本\tCtrl+Shift+R");
     AppendMenuW(tools, MF_STRING, IDM_SCRIPT_STOP, L"停止脚本\tCtrl+Shift+Q");
+    AppendMenuW(tools, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(tools, MF_STRING, IDM_OSC52, L"允许 OSC 52 写入剪贴板");
     AppendMenuW(tools, MF_STRING, IDM_SNIPPETS, L"快捷命令说明");
     HMENU help = CreatePopupMenu();
     AppendMenuW(help, MF_STRING, IDM_ABOUT, L"关于 TermX");
@@ -2505,6 +2728,21 @@ int App::run(HINSTANCE hInst) {
     ShowWindow(state.hwnd, SW_SHOW);
     UpdateWindow(state.hwnd);
     recomputeMetrics(&state);
+
+    state.termView = std::make_unique<TerminalView>();
+    {
+        TerminalView::Options vo;
+        vo.cellW = state.cellW;
+        vo.cellH = state.cellH;
+        vo.fontSize = static_cast<float>(std::max(6, state.cfg.fontSize));
+        vo.fontFamily = utf8ToWide(state.cfg.fontName);
+        vo.theme = state.themeIdx == 1 ? TerminalView::Theme::Light
+                 : state.themeIdx == 2 ? TerminalView::Theme::Solarized
+                                       : TerminalView::Theme::Dark;
+        std::string viewErr;
+        if (!state.termView->initialize(vo, viewErr)) state.termView.reset();
+    }
+    SetTimer(state.hwnd, kBlinkTimer, 500, nullptr);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0)) {

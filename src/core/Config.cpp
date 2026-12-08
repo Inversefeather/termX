@@ -288,6 +288,7 @@ Json::Value configToJson(const AppConfig& cfg) {
     root["fontSize"] = cfg.fontSize;
     root["showStatusBar"] = cfg.showStatusBar;
     root["broadcastInput"] = cfg.broadcastInput;
+    root["allowOsc52"] = cfg.allowOsc52;
     Json::Value snippets(Json::arrayValue);
     for (const std::string& s : cfg.snippets) snippets.append(s);
     root["snippets"] = snippets;
@@ -316,6 +317,7 @@ void jsonToConfig(const Json::Value& root, AppConfig& cfg) {
     cfg.fontSize = clampInt(jint(root, "fontSize", cfg.fontSize), 1, 256);
     cfg.showStatusBar = jbool(root, "showStatusBar", cfg.showStatusBar);
     cfg.broadcastInput = jbool(root, "broadcastInput", cfg.broadcastInput);
+    cfg.allowOsc52 = jbool(root, "allowOsc52", cfg.allowOsc52);
     if (root.isObject() && root.isMember("snippets") && root["snippets"].isArray()) {
         for (const Json::Value& s : root["snippets"]) {
             if (s.isString()) cfg.snippets.push_back(s.asString());

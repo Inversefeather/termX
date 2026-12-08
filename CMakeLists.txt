@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TermX VERSION 1.6.2 LANGUAGES CXX)
+project(TermX VERSION 1.7.0 LANGUAGES CXX)
 
 # Semantic version: project() VERSION is the single source of truth.
 # Generate a C++ header and a Windows VERSIONINFO resource from it.
@@ -68,6 +68,7 @@ target_compile_definitions(TermX PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AN
 target_link_directories(TermX PRIVATE ${LIBSSH2_LIBRARY_DIRS} ${JSONCPP_LIBRARY_DIRS})
 target_link_libraries(TermX PRIVATE
   ws2_32 crypt32 shell32 user32 gdi32 comdlg32 advapi32 dwmapi comctl32
+  d2d1 dwrite
   ${LIBSSH2_LIBRARIES} ssl crypto ${JSONCPP_LIBRARIES})
 target_link_options(TermX PRIVATE -municode -static-libgcc -static-libstdc++)
 
@@ -109,6 +110,7 @@ foreach(test_file ${TX_TEST_FILES})
   target_link_directories(${test_name} PRIVATE ${LIBSSH2_LIBRARY_DIRS} ${JSONCPP_LIBRARY_DIRS})
   target_link_libraries(${test_name} PRIVATE
     ws2_32 crypt32 shell32 user32 gdi32 comdlg32 advapi32 dwmapi comctl32
+    d2d1 dwrite
     ${LIBSSH2_LIBRARIES} ssl crypto ${JSONCPP_LIBRARIES})
   target_link_options(${test_name} PRIVATE -static-libgcc -static-libstdc++)
   add_dependencies(${test_name} tx_runtime_deps)

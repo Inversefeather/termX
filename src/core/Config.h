@@ -21,6 +21,7 @@ struct AppConfig {
     int fontSize = 16;
     bool showStatusBar = true;
     bool broadcastInput = false;
+    bool allowOsc52 = false;           // OSC 52 clipboard writes are off by default
     std::vector<std::string> snippets; // quick commands for the command palette
     int windowX = 80, windowY = 80, windowW = 1180, windowH = 780;
 };
