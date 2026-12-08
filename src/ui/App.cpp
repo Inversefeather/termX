@@ -84,7 +84,10 @@ struct Tab {
     // in place instead of opening a new tab.
     bool linkLost = false;
     // Rolling output capture used by the script engine's WaitForString.
-    ScriptCapture scriptCapture;
+    // Shared with the script thread so closing/reconnecting a tab cannot
+    // leave that thread dereferencing a destroyed Tab (use-after-free).
+    std::shared_ptr<ScriptCapture> scriptCapture =
+        std::make_shared<ScriptCapture>();
 
     // Chunk-safe byte-to-UTF-8 decoding. A socket read can end in the middle
     // of a Chinese character; the decoder carries those bytes into the next
@@ -1001,7 +1004,7 @@ void readerMain(State* s, Tab* t) {
             const std::string decoded =
                 t->decoder.decode(std::string(buf, static_cast<size_t>(n)));
             // Feed the script engine's screen-echo capture before the UI paint.
-            t->scriptCapture.append(decoded);
+            t->scriptCapture->append(decoded);
             queueOutput(decoded);
         } else if (n == 0) {
             // Timeout: the pending notification is already on its way.
@@ -1042,9 +1045,16 @@ void openSession(State* s, const SessionProfile& profile) {
     InvalidateRect(s->hwnd, nullptr, TRUE);
 }
 
+void stopScript(State* s); // defined below; used to cancel a script on tab close
+
 void closeTab(State* s, int index) {
     if (index < 0 || index >= static_cast<int>(s->tabs.size())) return;
     std::unique_ptr<Tab> tab = std::move(s->tabs[static_cast<size_t>(index)]);
+    // Stop a script bound to this tab before the Tab is destroyed. Its worker
+    // owns a shared capture so it stays memory-safe, but sending further keys
+    // to a closed session is wrong.
+    if (s->scriptRunning.load() && s->scriptTabId == tab->id)
+        stopScript(s);
     s->tabs.erase(s->tabs.begin() + index);
     tab->stop = true;
     if (tab->proto) tab->proto->close();
@@ -1525,11 +1535,23 @@ void postScriptSend(State* s, int tabId, const std::string& text) {
                  reinterpret_cast<LPARAM>(new std::string(text)));
 }
 
+// Everything the script worker needs is captured by value at launch time.
+// In particular it must not keep a raw Tab*: the UI thread can close or
+// reconnect that tab while a script is mid-WaitForString, and dereferencing
+// the freed Tab is what crashed TermX (access violation in ScriptCapture).
+struct ScriptCtx {
+    ScriptProfile profile;
+    int tabId = -1;
+    std::shared_ptr<ScriptCapture> capture;
+};
+
 // Host adapter: the VBScript interpreter performs crt.* calls here so every
 // terminal write is marshalled to the UI thread and Stop stays responsive.
+// `capture` is a shared copy owned by the worker, so it outlives the tab.
 class TabVbsHost final : public VbsHost {
 public:
-    TabVbsHost(State* s, int tabId) : s_(s), tabId_(tabId) {}
+    TabVbsHost(State* s, int tabId, std::shared_ptr<ScriptCapture> capture)
+        : s_(s), tabId_(tabId), capture_(std::move(capture)) {}
 
     bool cancelled() const override { return s_->scriptCancel.load(); }
 
@@ -1540,13 +1562,11 @@ public:
     }
 
     bool waitFor(const std::string& text, int timeoutMs) override {
-        Tab* t = nullptr;
-        for (const auto& cand : s_->tabs) if (cand->id == tabId_) { t = cand.get(); break; }
-        if (!t) return false;
+        if (!capture_) return false;
         int waited = 0;
         while (waited < timeoutMs && !cancelled()) {
             const int slice = std::min(200, timeoutMs - waited);
-            if (t->scriptCapture.waitFor(text, slice)) return true;
+            if (capture_->waitFor(text, slice)) return true;
             waited += slice;
         }
         return false;
@@ -1566,6 +1586,7 @@ public:
 private:
     State* s_;
     int tabId_;
+    std::shared_ptr<ScriptCapture> capture_;
 };
 
 // Worker thread: run parsed automation steps against one tab. All terminal
@@ -1573,9 +1594,10 @@ private:
 // on the tab's ScriptCapture so they don't block painting.
 DWORD WINAPI scriptThreadMain(LPVOID param) {
     State* s = g_state;
-    auto* ctx = static_cast<ScriptProfile*>(param);
-    const int tabId = s->scriptTabId;
-    ScriptProfile profile = *ctx;
+    auto* ctx = static_cast<ScriptCtx*>(param);
+    const int tabId = ctx->tabId;
+    const ScriptProfile profile = ctx->profile;
+    const std::shared_ptr<ScriptCapture> capture = ctx->capture;
     delete ctx;
 
     std::string src;
@@ -1597,7 +1619,7 @@ DWORD WINAPI scriptThreadMain(LPVOID param) {
             postScriptLog(s, tabId, "[TermX] 运行脚本 " + profile.name +
                                     " (vbscript, " +
                                     std::to_string(program.statements.size()) + " 段)");
-            TabVbsHost host(s, tabId);
+            TabVbsHost host(s, tabId, capture);
             const VbsResult result = runVbsProgram(program, host);
             if (!result.error.empty()) postScriptLog(s, tabId, "[TermX] " + result.error);
             postScriptLog(s, tabId, "[TermX] 脚本结束: " + profile.name +
@@ -1621,9 +1643,7 @@ DWORD WINAPI scriptThreadMain(LPVOID param) {
             Sleep(40);
             break;
         case ScriptStep::Kind::WaitForString: {
-            Tab* t = nullptr;
-            for (const auto& cand : s->tabs) if (cand->id == tabId) { t = cand.get(); break; }
-            if (t) t->scriptCapture.waitFor(step.text, step.timeoutMs);
+            if (capture) capture->waitFor(step.text, step.timeoutMs);
             break;
         }
         case ScriptStep::Kind::Sleep:
@@ -1652,9 +1672,12 @@ void startScript(State* s, int index) {
     s->scriptRunning = true;
     s->scriptTabId = t->id;
     s->scriptName = s->cfg.scripts[static_cast<size_t>(index)].name;
-    t->scriptCapture.clear();
-    HANDLE h = CreateThread(nullptr, 0, scriptThreadMain,
-                            new ScriptProfile(s->cfg.scripts[static_cast<size_t>(index)]), 0, nullptr);
+    t->scriptCapture->clear();
+    auto* ctx = new ScriptCtx();
+    ctx->profile = s->cfg.scripts[static_cast<size_t>(index)];
+    ctx->tabId = t->id;
+    ctx->capture = t->scriptCapture; // shared ownership; safe if the tab goes away
+    HANDLE h = CreateThread(nullptr, 0, scriptThreadMain, ctx, 0, nullptr);
     if (h) CloseHandle(h);
     else { s->scriptRunning = false; }
 }

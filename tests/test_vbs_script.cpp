@@ -1,7 +1,9 @@
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "core/ScriptEngine.h"
 #include "core/StringUtil.h"
 #include "core/VbsScript.h"
 
@@ -125,6 +127,17 @@ End Sub
     check(hasLine(h2.log, "W:Password/10000"), "explicit 10-second timeout converted to ms");
     check(hasLine(h2.log, "S:hello\r\n"), "vbCrLf constant and If branch work");
     check(hasLine(h2.log, "P:250"), "crt.Sleep alias works");
+
+    // ---- shared capture outlives the tab (crash regression) ----
+    // TermX used to let the script thread access Tab::scriptCapture through a
+    // raw pointer; closing the tab while WaitForString was in flight freed the
+    // Tab and caused an access violation. The worker now owns a shared_ptr.
+    std::shared_ptr<ScriptCapture> shared = std::make_shared<ScriptCapture>();
+    std::shared_ptr<ScriptCapture> workerCopy = shared; // script thread's copy
+    shared.reset();                                     // "tab" destroyed
+    workerCopy->append("prompt> ");
+    check(workerCopy->waitFor("prompt", 200), "captured output survives owner destruction");
+    check(workerCopy->snapshot() == "> ", "surviving capture still consumes matches");
 
     // ---- the actual user-supplied script, read through its wide path ----
     const std::string utf8Path = sourceDir() + "/../稳定性抖动脚本.vbs";
