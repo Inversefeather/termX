@@ -262,6 +262,28 @@ void testResize() {
     CHECK(t.cursorY() < t.rows());
 }
 
+void testLongLineNoLoss() {
+    // A long `tail` line must wrap into scrollback instead of being cut off.
+    tx::Terminal t(20, 3, 100);
+    const std::string longLine(45, 'X');
+    feedStr(t, (longLine + "\r\nEND").c_str());
+    CHECK(t.lineText(2) == L"END");
+
+    t.scrollBy(1);
+    CHECK(t.lineText(0) == std::wstring(20, L'X'));
+    CHECK(t.lineText(1) == std::wstring(20, L'X'));
+    CHECK(t.lineText(2) == std::wstring(5, L'X'));
+
+    // Double-width Chinese text wraps on cell boundaries without dropping cells.
+    tx::Terminal c(6, 2, 100);
+    const std::string chinese = "\xE4\xB8\xAD\xE6\x96\x87\xE6\xB5\x8B\xE8\xAF\x95"; // 中文测试
+    feedStr(c, chinese.c_str());
+    CHECK(c.cell(0, 0).ch == static_cast<wchar_t>(0x4E2D));
+    CHECK(c.cell(2, 0).ch == static_cast<wchar_t>(0x6587));
+    CHECK(c.cell(4, 0).ch == static_cast<wchar_t>(0x6D4B));
+    CHECK(c.cell(0, 1).ch == static_cast<wchar_t>(0x8BD5));
+}
+
 void testDecPrivateAndModes() {
     tx::Terminal t(4, 4, 50);
     feedStr(t, "abc\x1b[1;4r");
@@ -298,6 +320,7 @@ int main() {
     runTest("备用屏幕 (alternate screen)", testAlternateScreen);
     runTest("UTF-8 与 Tab", testUtf8AndTabs);
     runTest("resize 重排", testResize);
+    runTest("长行折行不丢字节 (long line wrap)", testLongLineNoLoss);
     runTest("DEC 私有模式与 ESC 序列", testDecPrivateAndModes);
 
     if (gFailures == 0) {

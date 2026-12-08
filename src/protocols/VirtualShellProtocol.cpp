@@ -160,14 +160,6 @@ std::string lowerAscii(std::string s) {
     return s;
 }
 
-bool isValidUtf8(const std::string& s) {
-    if (s.empty()) return true;
-    const int n = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                        s.data(), static_cast<int>(s.size()),
-                                        nullptr, 0);
-    return n > 0;
-}
-
 std::string replaceBackslashes(const std::wstring& value) {
     std::wstring copy = value;
     std::replace(copy.begin(), copy.end(), L'\\', L'/');

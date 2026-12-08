@@ -12,6 +12,7 @@
 #include <cwctype>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -80,6 +81,19 @@ struct Tab {
     bool linkLost = false;
     // Rolling output capture used by the script engine's WaitForString.
     ScriptCapture scriptCapture;
+
+    // Chunk-safe byte-to-UTF-8 decoding. A socket read can end in the middle
+    // of a Chinese character; the decoder carries those bytes into the next
+    // read instead of dropping or garbling them.
+    StreamDecoder decoder;
+
+    // Output queue: the reader thread appends here and signals the UI thread
+    // with a single notification. Posting one message per read could overflow
+    // the Windows message queue under heavy output (e.g. `tail -f`), losing
+    // the tail of the stream.
+    std::mutex outMu;
+    std::string outBuf;
+    bool outPending = false;
 };
 
 struct State {
@@ -121,6 +135,7 @@ struct State {
     bool fullscreen = false;
     RECT savedRect{};
     bool suppressChar = false;
+    Utf16Input textInput;             // joins WM_CHAR surrogate pairs
     // Script engine: a single script runs at a time against the active tab.
     std::atomic<bool> scriptRunning{false};
     std::atomic<bool> scriptCancel{false};
@@ -863,6 +878,8 @@ struct ConnectCtx {
     State* state = nullptr;
     int id = 0;
     int seq = 0;
+    int cols = 80;
+    int rows = 24;
     SessionProfile profile;
     std::shared_ptr<Protocol> proto;
 };
@@ -877,6 +894,11 @@ void startConnect(State* s, Tab* t) {
     ctx->state = s;
     ctx->id = t->id;
     ctx->seq = ++t->connectSeq;
+    // The PTY must be created at the real window size. Without this the
+    // remote shell uses the 80x24 default and tools like `ls` waste the right
+    // half of a wide terminal.
+    ctx->cols = s->cols;
+    ctx->rows = s->rows;
     ctx->profile = t->profile;
     ctx->proto = t->proto;
     HANDLE h = CreateThread(nullptr, 0, connectThread, ctx, 0, nullptr);
@@ -889,6 +911,8 @@ DWORD WINAPI connectThread(LPVOID param) {
     res.seq = ctx->seq;
     try {
         res.ok = ctx->proto->connect(ctx->profile, res.err);
+        if (res.ok)
+            ctx->proto->resize(ctx->cols, ctx->rows);
     } catch (const std::exception& e) {
         res.err = e.what();
     } catch (...) {
@@ -920,17 +944,26 @@ void readerMain(State* s, Tab* t) {
     }
 
     char buf[8192];
-    std::string pending;
-    DWORD lastFlush = GetTickCount();
-    auto flushPending = [&]() {
-        if (pending.empty()) return;
-        std::string* data = new std::string(std::move(pending));
-        pending.clear();
-        if (PostMessageW(s->hwnd, WM_TERM_DATA, static_cast<WPARAM>(t->id),
-                         reinterpret_cast<LPARAM>(data)) == 0) {
-            delete data;
+    // One notification per burst, with the bytes held in a per-tab queue.
+    // Posting a heap-allocated message for every read could overflow the
+    // Windows message queue during `tail -f` and lose the end of the output.
+    auto queueOutput = [&](const std::string& decoded) {
+        if (decoded.empty()) return;
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lock(t->outMu);
+            t->outBuf += decoded;
+            if (!t->outPending) {
+                t->outPending = true;
+                notify = true;
+            }
         }
-        lastFlush = GetTickCount();
+        if (notify && PostMessageW(s->hwnd, WM_TERM_DATA,
+                                   static_cast<WPARAM>(t->id), 0) == 0) {
+            // Queue full: the next chunk will try to notify again.
+            std::lock_guard<std::mutex> lock(t->outMu);
+            t->outPending = false;
+        }
     };
 
     bool linkDropped = false;
@@ -938,26 +971,24 @@ void readerMain(State* s, Tab* t) {
         int n = t->proto ? t->proto->readSome(buf, sizeof(buf), 30) : -1;
         if (n > 0) {
             if (t->log.isOpen()) t->log.write(buf, static_cast<size_t>(n));
-            std::string decoded(buf, static_cast<size_t>(n));
-            if (t->profile.encoding == "gbk") decoded = gbkToUtf8(decoded);
+            // Never convert a raw chunk in isolation: a Chinese character can
+            // straddle two socket reads.
+            const std::string decoded =
+                t->decoder.decode(std::string(buf, static_cast<size_t>(n)));
             // Feed the script engine's screen-echo capture before the UI paint.
             t->scriptCapture.append(decoded);
-            pending += decoded;
-            // Coalesce bursts into one paint message. 8ms is below the
-            // perceptual threshold but cuts message traffic dramatically.
-            if (pending.size() >= 4096 || GetTickCount() - lastFlush >= 8)
-                flushPending();
+            queueOutput(decoded);
         } else if (n == 0) {
-            flushPending();
+            // Timeout: the pending notification is already on its way.
         } else {
             // readSome returned -1: remote closed the channel or the socket
             // failed. If we didn't initiate a stop, that is a network drop.
             linkDropped = !t->stop;
-            flushPending();
             break;
         }
     }
-    flushPending();
+    // Flush the final incomplete byte sequence before saying goodbye.
+    queueOutput(t->decoder.flush());
     PostMessageW(s->hwnd, WM_TAB_ENDED, static_cast<WPARAM>(t->id),
                  linkDropped ? 1 : 0);
 }
@@ -966,6 +997,7 @@ void openSession(State* s, const SessionProfile& profile) {
     auto tab = std::make_unique<Tab>();
     tab->id = s->nextId.fetch_add(1);
     tab->profile = profile;
+    tab->decoder = StreamDecoder(profile.encoding);
     tab->term = std::make_shared<Terminal>(s->cols, s->rows);
     tab->proto = makeProtocolFor(profile);
     tab->status = "连接中...";
@@ -1017,6 +1049,12 @@ void reconnectTab(State* s, Tab* t) {
     // Use the profile-aware factory: Shell sessions without an explicit
     // executable must keep using the built-in virtual shell, not cmd.exe.
     t->proto = makeProtocolFor(t->profile);
+    t->decoder = StreamDecoder(t->profile.encoding);
+    {
+        std::lock_guard<std::mutex> lock(t->outMu);
+        t->outBuf.clear();
+        t->outPending = false;
+    }
     t->connected = false;
     t->stop = false;
     t->status = "连接中...";
@@ -1082,6 +1120,7 @@ bool handleAuthFailure(State* s, Tab* t, const std::string& err) {
     if (t->term) t->term->feed(prompt.data(), prompt.size());
     t->awaitingPassword = true;
     t->pendingPassword.clear();
+    s->textInput.reset();
     // Start from a clean slate: a stale suppressChar (from a previous prompt
     // or an unrelated key) would swallow the first password character.
     s->suppressChar = false;
@@ -1124,14 +1163,19 @@ void duplicateTab(State* s) {
 
 void sendData(State* s, const std::string& data) {
     if (data.empty()) return;
+    auto sendTo = [&](Tab* t) {
+        if (!t || !t->connected || !t->proto) return;
+        // Keyboard input is UTF-8. GBK sessions need CP936 bytes, otherwise
+        // every Chinese character arrives at the remote as three mojibake bytes.
+        const std::string payload = encodeForSession(data, t->profile.encoding,
+                                                     t->decoder.prefersGbk());
+        t->proto->writeAll(payload.data(), payload.size());
+    };
     if (s->cfg.broadcastInput) {
-        for (auto& t : s->tabs) {
-            if (t->connected && t->proto) t->proto->writeAll(data.data(), data.size());
-        }
+        for (auto& t : s->tabs) sendTo(t.get());
         return;
     }
-    Tab* t = activeTab(s);
-    if (t && t->connected && t->proto) t->proto->writeAll(data.data(), data.size());
+    sendTo(activeTab(s));
 }
 
 // ---------------------------------------------------------------- clipboard
@@ -1741,15 +1785,17 @@ void handleKeyDown(State* s, WPARAM wParam, bool shift) {
 void handleChar(State* s, WPARAM wParam) {
     if (s->suppressChar) { s->suppressChar = false; return; }
     if (wParam == 0) return;
+    // WM_CHAR delivers UTF-16 code units; a single emoji arrives as two
+    // messages. Joining them here keeps terminal input valid UTF-8.
+    const std::string utf8 = s->textInput.feed(static_cast<unsigned int>(wParam));
+    if (utf8.empty()) return;
     Tab* t = activeTab(s);
     if (t && t->awaitingPassword) {
         // Collect the password without echoing it back to the terminal.
-        std::wstring w(1, static_cast<wchar_t>(wParam));
-        t->pendingPassword += wideToUtf8(w);
+        t->pendingPassword += utf8;
         return;
     }
-    std::wstring w(1, static_cast<wchar_t>(wParam));
-    sendData(s, wideToUtf8(w));
+    sendData(s, utf8);
 }
 
 // Opening a recent session from the start page also moves it to the front so
@@ -2036,12 +2082,16 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_TERM_DATA: {
-        auto* data = reinterpret_cast<std::string*>(lParam);
         Tab* t = findTab(s, static_cast<int>(wParam));
-        if (data) {
-            if (t && t->term) t->term->feed(data->data(), data->size());
-            delete data;
+        std::string chunk;
+        if (t) {
+            std::lock_guard<std::mutex> lock(t->outMu);
+            t->outPending = false;
+            chunk.swap(t->outBuf);
+            t->outBuf.clear();
         }
+        if (t && t->term && !chunk.empty())
+            t->term->feed(chunk.data(), chunk.size());
         // Only the terminal surface changed; leave tabs and status bar alone.
         RECT termOnly = termRectOf(s);
         InvalidateRect(hwnd, &termOnly, FALSE);
@@ -2106,6 +2156,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (t) {
                 if (res->ok) {
                     t->connected = true;
+                    // The window may have changed size while connecting.
+                    // Keep the PTY in sync so remote tools use the full width.
+                    if (t->proto) t->proto->resize(s->cols, s->rows);
                     setStatus(t, t->proto ? t->proto->status() : "已连接");
                     t->reader = std::thread(readerMain, s, t);
                 } else {
