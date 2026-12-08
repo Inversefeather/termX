@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <commdlg.h>
+#include <commctrl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include "core/Types.h"
 #include "ui/Dialogs.h"
 #include "ui/InputPolicy.h"
+#include "ui/LayoutPolicy.h"
 #include "ui/MenuPolicy.h"
 #include "ui/ReconnectPolicy.h"
 #include "ui/StatusPolicy.h"
@@ -47,6 +49,7 @@ constexpr UINT WM_CONNECT_DONE = WM_APP + 3;
 constexpr UINT WM_SCRIPT_DONE = WM_APP + 4;   // script finished / cancelled
 constexpr UINT WM_SCRIPT_LOG = WM_APP + 5;    // script wants a line in terminal
 constexpr UINT WM_SCRIPT_SEND = WM_APP + 6;   // script injects keys into a tab
+constexpr UINT WM_RESIZE_SYNC = WM_APP + 7;   // late PTY size re-sync after first output
 
 constexpr int kTabLeft = 6;
 constexpr int kTabWidth = 168;
@@ -94,6 +97,12 @@ struct Tab {
     std::mutex outMu;
     std::string outBuf;
     bool outPending = false;
+    // Grid used when the PTY/channel was created. If the window changed while
+    // connecting we re-send the size once the first output arrives, because
+    // some shells cache COLUMNS/LINES before processing SIGWINCH.
+    int createdCols = 0;
+    int createdRows = 0;
+    bool sizeSynced = false;
 };
 
 struct State {
@@ -116,6 +125,8 @@ struct State {
     int tabHeight = 38;
     int statusHeight = 30;
     int hoverTab = -1;
+    HWND tipWnd = nullptr;             // tooltip showing full (unclipped) tab names
+    std::wstring tipText;
     bool hoverClose = false;
     bool hoverAdd = false;
     int hoverStart = -1;              // hit id on the start page, -1 = none
@@ -424,10 +435,12 @@ void recomputeMetrics(State* s) {
 
     RECT rc{};
     GetClientRect(s->hwnd, &rc);
-    int width = std::max(200, static_cast<int>(rc.right));
-    int height = std::max(120, static_cast<int>(rc.bottom) - s->tabHeight - s->statusHeight);
-    s->cols = std::max(20, width / s->cellW);
-    s->rows = std::max(6, height / s->cellH);
+    const TermSize grid = termSizeFor(static_cast<int>(rc.right),
+                                      static_cast<int>(rc.bottom),
+                                      s->tabHeight, s->statusHeight,
+                                      s->cellW, s->cellH);
+    s->cols = grid.cols;
+    s->rows = grid.rows;
     for (auto& t : s->tabs) {
         if (t->term) t->term->resize(s->cols, s->rows);
         if (t->connected && t->proto) t->proto->resize(s->cols, s->rows);
@@ -901,6 +914,13 @@ void startConnect(State* s, Tab* t) {
     ctx->rows = s->rows;
     ctx->profile = t->profile;
     ctx->proto = t->proto;
+    // Create the PTY/NAWS with the real grid from the very start. Resizing
+    // afterwards is still needed, but a correct initial size lets remote
+    // shells pick up COLUMNS/LINES before they cache them.
+    t->proto->setInitialSize(s->cols, s->rows);
+    t->createdCols = s->cols;
+    t->createdRows = s->rows;
+    t->sizeSynced = false;
     HANDLE h = CreateThread(nullptr, 0, connectThread, ctx, 0, nullptr);
     if (h) CloseHandle(h); else delete ctx;
 }
@@ -970,6 +990,10 @@ void readerMain(State* s, Tab* t) {
     while (!t->stop) {
         int n = t->proto ? t->proto->readSome(buf, sizeof(buf), 30) : -1;
         if (n > 0) {
+            if (!t->sizeSynced) {
+                t->sizeSynced = true;
+                PostMessageW(s->hwnd, WM_RESIZE_SYNC, static_cast<WPARAM>(t->id), 0);
+            }
             if (t->log.isOpen()) t->log.write(buf, static_cast<size_t>(n));
             // Never convert a raw chunk in isolation: a Chinese character can
             // straddle two socket reads.
@@ -2014,6 +2038,34 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 s->hoverAdd = hoverAdd;
                 RECT tabOnly = tabRectOf(s);
                 InvalidateRect(hwnd, &tabOnly, FALSE);
+                // Show the full name for tabs whose label is ellipsized.
+                if (s->tipWnd) {
+                    if (hoverTab >= 0 && hoverTab < static_cast<int>(s->tabs.size())) {
+                        s->tipText = utf8ToWide(s->tabs[static_cast<size_t>(hoverTab)]->profile.name);
+                        if (!s->tipText.empty() && !s->tabs[static_cast<size_t>(hoverTab)]->connected)
+                            s->tipText += L" [断开]";
+                        TOOLINFOW ti{};
+                        ti.cbSize = sizeof(ti);
+                        ti.hwnd = hwnd;
+                        ti.uId = 1;
+                        ti.lpszText = const_cast<wchar_t*>(s->tipText.c_str());
+                        SendMessageW(s->tipWnd, TTM_UPDATETIPTEXTW, 0,
+                                     reinterpret_cast<LPARAM>(&ti));
+                        SendMessageW(s->tipWnd, TTM_TRACKACTIVATE, TRUE,
+                                     reinterpret_cast<LPARAM>(&ti));
+                        POINT pt{mx, my};
+                        ClientToScreen(hwnd, &pt);
+                        SendMessageW(s->tipWnd, TTM_TRACKPOSITION, 0,
+                                     MAKELPARAM(pt.x + 14, pt.y + 18));
+                    } else {
+                        TOOLINFOW ti{};
+                        ti.cbSize = sizeof(ti);
+                        ti.hwnd = hwnd;
+                        ti.uId = 1;
+                        SendMessageW(s->tipWnd, TTM_TRACKACTIVATE, FALSE,
+                                     reinterpret_cast<LPARAM>(&ti));
+                    }
+                }
             }
             int hoverStart = hitStart(s, mx, my);
             if (hoverStart != s->hoverStart) {
@@ -2055,6 +2107,14 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     case WM_MOUSELEAVE: {
+        if (s && s->tipWnd) {
+            TOOLINFOW ti{};
+            ti.cbSize = sizeof(ti);
+            ti.hwnd = hwnd;
+            ti.uId = 1;
+            SendMessageW(s->tipWnd, TTM_TRACKACTIVATE, FALSE,
+                         reinterpret_cast<LPARAM>(&ti));
+        }
         if (s && (s->hoverTab != -1 || s->hoverClose || s->hoverAdd || s->hoverStart != -1)) {
             s->hoverTab = -1;
             s->hoverClose = s->hoverAdd = false;
@@ -2097,10 +2157,29 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         InvalidateRect(hwnd, &termOnly, FALSE);
         return 0;
     }
+    case WM_RESIZE_SYNC: {
+        Tab* t = findTab(s, static_cast<int>(wParam));
+        if (t && t->connected && t->proto &&
+            needsResizeOnFirstOutput(t->createdCols, t->createdRows, s->cols, s->rows)) {
+            // The window was resized during connect; the first output has now
+            // arrived, so the remote shell is ready to accept the final size.
+            t->proto->resize(s->cols, s->rows);
+        }
+        return 0;
+    }
     case WM_TAB_ENDED: {
         Tab* t = findTab(s, static_cast<int>(wParam));
         const bool linkLost = lParam != 0;
         if (t) {
+            // Flush any bytes queued by the reader before appending our own
+            // notice, otherwise the notice can appear before the final output.
+            std::string tail;
+            {
+                std::lock_guard<std::mutex> lock(t->outMu);
+                tail.swap(t->outBuf);
+                t->outPending = false;
+            }
+            if (t->term && !tail.empty()) t->term->feed(tail.data(), tail.size());
             t->connected = false;
             if (t->proto) t->proto->close();
             if (linkLost) {
@@ -2190,6 +2269,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             std::string err;
             saveConfig(s->cfg, err);
             releaseFonts(s);
+            if (s->tipWnd) { DestroyWindow(s->tipWnd); s->tipWnd = nullptr; }
         }
         PostQuitMessage(0);
         return 0;
@@ -2298,6 +2378,22 @@ int App::run(HINSTANCE hInst) {
         g_state = nullptr;
         WSACleanup();
         return 1;
+    }
+    InitCommonControls();
+    state.tipWnd = CreateWindowExW(WS_EX_TRANSPARENT, TOOLTIPS_CLASSW, nullptr,
+                                   WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                   state.hwnd, nullptr, hInst, nullptr);
+    if (state.tipWnd) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof(ti);
+        ti.hwnd = state.hwnd;
+        ti.uId = 1;
+        ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
+        ti.rect = RECT{0, 0, 0, 0};
+        ti.lpszText = const_cast<wchar_t*>(L"");
+        SendMessageW(state.tipWnd, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
+        SendMessageW(state.tipWnd, TTM_SETMAXTIPWIDTH, 0, 320);
     }
     SendMessageW(state.hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(appIcon));
     SendMessageW(state.hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(appIcon));

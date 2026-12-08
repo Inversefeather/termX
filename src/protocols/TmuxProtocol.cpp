@@ -47,6 +47,7 @@ bool TmuxProtocol::connect(const SessionProfile& profile, std::string& err)
 
     if (useSsh) {
         auto ssh = std::make_shared<SSHProtocol>();
+        ssh->setInitialSize(cols_, rows_);
         SessionProfile sub;
         sub.host = profile.host;
         sub.port = profile.port == 0 ? 22 : profile.port;
@@ -60,6 +61,7 @@ bool TmuxProtocol::connect(const SessionProfile& profile, std::string& err)
         transportLabel_ = "ssh";
     } else {
         auto shell = std::make_shared<ShellProtocol>();
+        shell->setInitialSize(cols_, rows_);
         SessionProfile sub;
         sub.useConPty = profile.useConPty;
         sub.workingDir = profile.workingDir;
@@ -120,8 +122,20 @@ bool TmuxProtocol::writeAll(const char* data, size_t len)
     return inner_->writeAll(data, len);
 }
 
+void TmuxProtocol::setInitialSize(int cols, int rows)
+{
+    if (cols > 0 && rows > 0) {
+        cols_ = cols;
+        rows_ = rows;
+    }
+}
+
 bool TmuxProtocol::resize(int cols, int rows)
 {
+    if (cols > 0 && rows > 0) {
+        cols_ = cols;
+        rows_ = rows;
+    }
     if (!isOpen())
         return false;
     // The inner backend updates its own PTY (ConPTY / SSH pty / NAWS), which

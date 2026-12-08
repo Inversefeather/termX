@@ -87,6 +87,11 @@ public:
     // Write all bytes; returns false on failure.
     virtual bool writeAll(const char* data, size_t len) = 0;
 
+    // Capture the terminal grid before connect() so the PTY is created at the
+    // correct size. Default calls resize(); protocols whose resize() needs a
+    // live channel may override to just remember the size.
+    virtual void setInitialSize(int cols, int rows) { resize(cols, rows); }
+
     // Terminal window size change (PTY / NAWS / ConPTY).
     virtual bool resize(int cols, int rows) = 0;
 

@@ -26,6 +26,7 @@ public:
     bool isOpen() const override;
     int readSome(char* buf, size_t len, int timeoutMs) override;
     bool writeAll(const char* data, size_t len) override;
+    void setInitialSize(int cols, int rows) override;
     bool resize(int cols, int rows) override;
     std::string status() const override;
 
@@ -47,6 +48,8 @@ private:
 
     bool conPty_ = false;
     DWORD pid_ = 0;
+    int cols_ = 80;
+    int rows_ = 24;
     std::atomic<bool> closed_{true};
 };
 

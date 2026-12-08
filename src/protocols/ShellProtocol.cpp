@@ -183,8 +183,8 @@ bool ShellProtocol::startConPty(const std::wstring& command,
     clearInheritance(hOutRead_);
 
     COORD size{};
-    size.X = 80;
-    size.Y = 24;
+    size.X = static_cast<SHORT>(std::max(1, std::min(cols_, 32767)));
+    size.Y = static_cast<SHORT>(std::max(1, std::min(rows_, 32767)));
     if (FAILED(api.create(size, hInRead_, hOutWrite_, 0, &hpc_)) || hpc_ == nullptr) {
         err = "CreatePseudoConsole failed";
         cleanupAfterFailure();
@@ -393,8 +393,20 @@ bool ShellProtocol::writeAll(const char* data, size_t len)
     return true;
 }
 
+void ShellProtocol::setInitialSize(int cols, int rows)
+{
+    if (cols > 0 && rows > 0) {
+        cols_ = cols;
+        rows_ = rows;
+    }
+}
+
 bool ShellProtocol::resize(int cols, int rows)
 {
+    if (cols > 0 && rows > 0) {
+        cols_ = cols;
+        rows_ = rows;
+    }
     if (closed_.load())
         return false;
     if (!conPty_ || hpc_ == nullptr)

@@ -213,10 +213,11 @@ bool TelnetProtocol::connect(const SessionProfile& profile, std::string& err)
         return false;
 
     resetNegotiation();
-    cols_ = 80;
-    rows_ = 24;
+    // Preserve the window size captured before connect(). Resetting it to
+    // 80x24 here used to overwrite the real terminal size and left `ls`
+    // rendered as a single narrow column with wasted space on the right.
 
-    // Proactively announce NAWS support, then send the default window size.
+    // Proactively announce NAWS support, then send the current window size.
     ourWill_[kOptNaws] = 1;
     const unsigned char willNaws[3] = { kIac, kWill, kOptNaws };
     SocketBase::writeAll(reinterpret_cast<const char*>(willNaws), sizeof(willNaws));
